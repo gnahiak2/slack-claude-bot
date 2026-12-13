@@ -1,3 +1,5 @@
+import { redact } from "./redact.js";
+
 /**
  * Minimal Markdown -> Slack mrkdwn conversion plus chunking.
  *
@@ -6,8 +8,20 @@
  * stashed before any rewriting so its contents are never mangled.
  */
 
-/** Slack hard-limits messages at 4000 chars; stay under it comfortably. */
-export const SLACK_SAFE_LIMIT = 3500;
+/**
+ * Slack hard-limits a message's plain `text` at 40k characters, but a wall of
+ * mrkdwn that size is unreadable and Slack's clients start folding it long
+ * before that. We post plain `text` (never a section block), so ~3900 is the
+ * comfortable, safe per-message budget: under the 4000-character section limit
+ * that applies if this ever moves into blocks, and short enough to stay one
+ * glance.
+ *
+ * (@slack/types does offer a `markdown` block with a 12k limit, but it targets
+ * AI-app message surfaces; switching every answer to blocks would only pay off
+ * if Slack accepts that block in every DM and channel thread, which is exactly
+ * what we cannot verify from here.)
+ */
+export const SLACK_SAFE_LIMIT = 3900;
 
 const PLACEHOLDER_OPEN = "\uE000";
 const PLACEHOLDER_CLOSE = "\uE001";
@@ -96,6 +110,13 @@ function fenceState(text: string): FenceState {
 
 const MIN_BREAK_RATIO = 0.4;
 
+/** True when a chunk is only fence markers, i.e. an empty code block. */
+function onlyFences(text: string): boolean {
+  return !text
+    .split("\n")
+    .some((line) => line.trim().length > 0 && !/^\s*```/.test(line));
+}
+
 /** Pick a split index at or before `limit`, preferring paragraph breaks. */
 function findCut(text: string, limit: number): number {
   const window = text.slice(0, limit);
@@ -124,7 +145,8 @@ export function splitForSlack(
 
   const normalized = text.replace(/\r\n/g, "\n");
   if (normalized.length <= limit) {
-    return normalized.trim().length > 0 ? [normalized] : [];
+    // An answer that is nothing but an empty code fence has no content.
+    return normalized.trim().length > 0 && !onlyFences(normalized) ? [normalized] : [];
   }
 
   const chunks: string[] = [];
@@ -142,7 +164,9 @@ export function splitForSlack(
     }
 
     const cleaned = head.replace(/^\n+/, "").replace(/\s+$/, "");
-    if (cleaned.length > 0) chunks.push(cleaned);
+    // Never emit a code block with nothing in it: fold a bare fence opener
+    // into the next chunk instead.
+    if (cleaned.length > 0 && !onlyFences(cleaned)) chunks.push(cleaned);
 
     rest = tail;
 
@@ -151,7 +175,30 @@ export function splitForSlack(
   }
 
   const tailCleaned = rest.replace(/^\n+/, "").replace(/\s+$/, "");
-  if (tailCleaned.length > 0) chunks.push(tailCleaned);
+  if (tailCleaned.length > 0 && !onlyFences(tailCleaned)) chunks.push(tailCleaned);
 
+  return chunks;
+}
+
+/**
+ * Build the exact chunks of a successful reply.
+ *
+ * Both the streaming path and the plain post path end here, so an answer looks
+ * identical whether or not it streamed: redact, Markdown -> mrkdwn, split, and
+ * one footer on the last message.
+ */
+export function replyChunks(
+  text: string,
+  footer: string,
+  fallback = "(Claude returned an empty response.)",
+): string[] {
+  const mrkdwn = markdownToMrkdwn(redact(text));
+  const trailer = footer.length > 0 ? `\n\n${footer}` : "";
+  // Reserve the footer's room up front so the last chunk never exceeds the
+  // per-message budget after it is appended.
+  const limit = Math.max(200, SLACK_SAFE_LIMIT - trailer.length);
+  const chunks = splitForSlack(mrkdwn, limit);
+  const last = chunks.pop() ?? fallback;
+  chunks.push(`${last}${trailer}`);
   return chunks;
 }

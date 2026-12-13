@@ -7,6 +7,7 @@ import path from "node:path";
 import { sealV1 } from "../src/crypto.ts";
 import { parseKeysFile } from "../src/keys.ts";
 import {
+  SessionStore,
   UserStore,
   readJsonFile,
   writeJsonAtomic,
@@ -200,3 +201,96 @@ function keyIdOf(record: { sealed: string } | undefined): string {
   const parsed = JSON.parse(record.sealed) as { v?: number; kid?: string };
   return parsed.v === 1 ? "legacy" : (parsed.kid ?? "unknown");
 }
+
+test("UserStore: a saved credential records savedAt, and rotation keeps it", async () => {
+  const dir = await tempDir();
+  const file = path.join(dir, "users.json");
+
+  const store = new UserStore(file, ringOf("k1", "k2"));
+  await store.init();
+  await store.setToken("U1", TOKEN);
+
+  const written = JSON.parse(await fs.readFile(file, "utf8")) as {
+    users: Record<string, { savedAt?: string; updatedAt?: string }>;
+  };
+  const savedAt = written.users.U1?.savedAt;
+  assert.ok(typeof savedAt === "string" && !Number.isNaN(new Date(savedAt).getTime()));
+
+  const read = await store.readCredential("U1");
+  assert.equal(read.state, "ok");
+  assert.equal(read.state === "ok" ? read.token : null, TOKEN);
+  assert.equal(read.state === "ok" ? read.savedAt : null, savedAt);
+
+  // A rotation re-seals the record but the credential was not saved again.
+  await store.rotateAll();
+  const after = await store.readCredential("U1");
+  assert.equal(after.state === "ok" ? after.savedAt : null, savedAt);
+
+  assert.deepEqual(await store.readCredential("U2"), { state: "missing" });
+});
+
+test("UserStore: records from before savedAt existed still read, with no date", async () => {
+  const dir = await tempDir();
+  const file = path.join(dir, "users.json");
+  const legacyKey = Buffer.from(hexKey(7), "hex");
+
+  // A v1 record, and a v2 record copied from an older release: neither has a
+  // savedAt field, which must not break the App Home.
+  await writeJsonAtomic(file, {
+    version: 1,
+    users: {
+      U1: { sealed: sealV1(legacyKey, TOKEN), updatedAt: new Date(0).toISOString() },
+    },
+  });
+
+  const store = new UserStore(
+    file,
+    parseKeysFile([`legacy:${hexKey(7)}`, `k1:${hexKey(1)}`].join("\n")),
+  );
+  await store.init();
+
+  const read = await store.readCredential("U1");
+  assert.equal(read.state, "ok");
+  assert.equal(read.state === "ok" ? read.savedAt : "x", null);
+
+  // The lazy v2 rewrite must not invent a date either.
+  const written = JSON.parse(await fs.readFile(file, "utf8")) as {
+    users: Record<string, { savedAt?: string }>;
+  };
+  assert.equal(written.users.U1?.savedAt, undefined);
+});
+
+test("UserStore: an unreadable record reports unreadable, not missing", async () => {
+  const dir = await tempDir();
+  const file = path.join(dir, "users.json");
+
+  const writer = new UserStore(file, ringOf("k9"));
+  await writer.init();
+  await writer.setToken("U1", TOKEN);
+
+  const reader = new UserStore(file, ringOf("k1"), { log: () => undefined });
+  await reader.init();
+
+  assert.deepEqual(await reader.readCredential("U1"), { state: "unreadable" });
+  assert.equal(await reader.getToken("U1"), null);
+});
+
+test("SessionStore: counts only the sessions a user owns", async () => {
+  const dir = await tempDir();
+  const file = path.join(dir, "sessions.json");
+  const store = new SessionStore(file);
+  await store.init();
+
+  await store.set("C1:1.1:U1", "s1", "U1");
+  await store.set("C1:1.2:U1", "s2", "U1");
+  await store.set("C1:1.1:U2", "s3", "U2");
+
+  assert.equal(store.countForUser("U1"), 2);
+  assert.equal(store.countForUser("U2"), 1);
+  assert.equal(store.countForUser("U3"), 0);
+
+  assert.equal(await store.deleteAllForUser("U1"), 2);
+  assert.equal(store.countForUser("U1"), 0);
+  assert.equal(store.countForUser("U2"), 1);
+});
+

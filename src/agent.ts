@@ -1,8 +1,10 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 
+import { AgentSdkEventAdapter } from "./adapters/agentSdk.js";
 import { classifyToken } from "./credentials.js";
 import { type AgentErrorKind, classifyFailure } from "./errors.js";
+import { type AgentEvent, eventErrorKind } from "./events.js";
 import {
   AGENT_WRAPPER,
   type AgentDirs,
@@ -14,15 +16,29 @@ import { redact, registerSecret, unregisterSecret } from "./redact.js";
  * Wrapper around the Claude Agent SDK `query()` call.
  *
  * Everything here is shaped by the installed SDK typings
- * (@anthropic-ai/claude-agent-sdk 0.2.141, sdk.d.ts):
+ * (@anthropic-ai/claude-agent-sdk 0.3.346, sdk.d.ts):
  *
- *   query({ prompt, options }): Query   // Query extends AsyncGenerator<SDKMessage, void>
- *   Options.permissionMode / .allowDangerouslySkipPermissions / .allowedTools
- *   Options.settingSources / .systemPrompt / .env / .resume / .cwd / .model
- *   Options.pathToClaudeCodeExecutable  // sdk.d.ts:1491
- *   SDKSystemMessage   { type: "system", subtype: "init", session_id }
- *   SDKResultMessage   { type: "result", subtype, result, session_id, is_error, total_cost_usd }
+ *   sdk.d.ts:3784  query({ prompt, options }): Query   // Query extends AsyncGenerator<SDKMessage, void>
+ *   sdk.d.ts:1730  Options.abortController  // cancels the run (Stop button / !stop)
+ *   sdk.d.ts:1788  Options.allowedTools      (auto-allowed tool names)
+ *   sdk.d.ts:1845  Options.tools             (the actual available set)
+ *   sdk.d.ts:1865  Options.env               // REPLACES the child env, not merged
+ *   sdk.d.ts:2077  Options.includePartialMessages // emits SDKPartialAssistantMessage
+ *   sdk.d.ts:2204  Options.model
+ *   sdk.d.ts:2221  Options.pathToClaudeCodeExecutable
+ *   sdk.d.ts:2236  Options.permissionMode
+ *   sdk.d.ts:2248  Options.allowDangerouslySkipPermissions
+ *   sdk.d.ts:2337  Options.resume
+ *   sdk.d.ts:2573  Options.settingSources    // [] = load no filesystem settings
+ *   sdk.d.ts:2724  Options.systemPrompt      // { type: "preset", preset, append }
+ *   sdk.d.ts:2142  Options.maxTurns
+ *   sdk.d.ts:7052  SDKSystemMessage  { type: "system", subtype: "init", session_id, model }
+ *   sdk.d.ts:6786  SDKResultMessage  { type: "result", subtype, result, session_id, is_error, total_cost_usd }
+ *
+ * SDK messages are translated to provider-neutral AgentEvents by
+ * adapters/agentSdk.ts; nothing below depends on the Slack layer's rendering.
  */
+
 
 export const ALLOWED_TOOLS = [
   "Read",
@@ -57,10 +73,11 @@ const BASE_ENV_KEYS = [
  * Build a deliberately minimal environment for the agent subprocess.
  *
  * The SDK replaces the subprocess env entirely when `Options.env` is set
- * (`let Y4 = L4 ? { ...L4 } : { ...process.env }` in sdk.mjs), so everything
- * omitted here — the Slack tokens, the master keys, ... — is simply invisible
- * to the agent's Bash tool. The SDK passes this env through `spawn(..., {env})`;
- * the token never becomes a command-line argument.
+ * (sdk.mjs, `SM()`: `let Ut = F ? { ...F } : { ...process.env }`), so
+ * everything omitted here — the Slack tokens, the master keys, ... — is simply
+ * invisible to the agent's Bash tool. The SDK passes this env through
+ * `spawn(command, args, { env })` (`spawnLocalProcess`), and the token never
+ * becomes a command-line argument.
  *
  * HOME, USER, TMPDIR and CLAUDE_CONFIG_DIR are pinned to this user's own
  * directories, and AGENT_UID tells the setpriv wrapper which uid to become.
@@ -108,20 +125,6 @@ export function buildAgentEnv(
   return env;
 }
 
-const TOOL_STATUS: Record<string, string> = {
-  Read: "reading files",
-  Write: "writing files",
-  Edit: "editing files",
-  Glob: "searching the workspace",
-  Grep: "searching the workspace",
-  Bash: "running a command",
-  WebSearch: "searching the web",
-  WebFetch: "fetching a page",
-};
-
-function statusForTool(name: string): string {
-  return TOOL_STATUS[name] ?? `using ${name}`;
-}
 
 export interface RunQueryParams {
   prompt: string;
@@ -131,31 +134,61 @@ export interface RunQueryParams {
   model: string;
   /** Existing SDK session id to resume, if any. */
   resumeSessionId?: string | null;
-  /** Called (unthrottled) whenever the agent starts using a tool. */
-  onStatus?: (status: string) => void;
+  /**
+   * Provider-neutral live events. The Slack layer renders only these, so the
+   * Agent SDK is not part of its API surface.
+   */
+  onEvent?: (event: AgentEvent) => void;
+  /** Aborting this stops the run (Stop button / !stop) and keeps the session. */
+  abortController?: AbortController;
 }
 
 export interface RunQueryResult {
   ok: boolean;
+  /** True when the run was stopped by the user rather than failing. */
+  aborted: boolean;
   /** Assistant text on success, short human-readable failure text otherwise. */
   text: string;
   sessionId: string | null;
   totalCostUsd: number | null;
-  /** Why the run failed (auth, rate limit, overloaded, or none). */
+  /** The model this run actually used (from the SDK's init message). */
+  model: string | null;
+  /** Why the run failed (auth, rate limit, overloaded, model, or none). */
   errorKind: AgentErrorKind;
-}
-
-interface AssistantContentBlock {
-  type?: string;
-  name?: string;
-}
-
-interface AssistantMessageShape {
-  content?: unknown;
 }
 
 const SESSION_MISSING_PATTERN =
   /no conversation found|session[^.]*not (found|exist)|invalid session|session id[^.]*(invalid|unknown)/i;
+
+/**
+ * Hold terminal events back for one resume attempt. A stale session fails with
+ * an error result and is retried without `resume`; the failed attempt's error
+ * must not reach the UI as the final state. Non-terminal events (thinking,
+ * tools, text) flow through immediately.
+ */
+class TerminalGate {
+  private held: AgentEvent | null = null;
+
+  constructor(private readonly sink: ((event: AgentEvent) => void) | undefined) {}
+
+  readonly emit = (event: AgentEvent): void => {
+    if (event.type === "done" || event.type === "error") {
+      this.held = event;
+      return;
+    }
+    this.sink?.(event);
+  };
+
+  flush(): void {
+    const event = this.held;
+    this.held = null;
+    if (event) this.sink?.(event);
+  }
+
+  discard(): void {
+    this.held = null;
+  }
+}
 
 export async function runQuery(params: RunQueryParams): Promise<RunQueryResult> {
   // A user's token is registered as a live secret only for the duration of the
@@ -173,21 +206,45 @@ async function runQueryWithRetry(params: RunQueryParams): Promise<RunQueryResult
   const resume = params.resumeSessionId ?? null;
 
   if (resume) {
+    // The first attempt may fail because its session is stale. Hold its
+    // terminal event until the outcome is known, so a retry does not flash a
+    // failure in Slack before the fresh run starts.
+    const gate = new TerminalGate(params.onEvent);
+    const attempt: RunQueryParams = { ...params, onEvent: gate.emit };
+
     let first: RunQueryResult;
     try {
-      first = await runQueryOnce(params, resume);
+      first = await runQueryOnce(attempt, resume);
     } catch (err) {
+      if (params.abortController?.signal.aborted) {
+        gate.discard();
+        return abortedResult(null, params.model);
+      }
+
       const message = errorText(err);
       const kind = classifyFailure(null, message);
-      if (kind !== "none") return failure(kind, message, resume);
+      if (kind !== "none") {
+        gate.emit({ type: "error", kind: eventErrorKind(kind), message });
+        gate.flush();
+        return failure(kind, message, resume, params.model);
+      }
 
       // A stale/missing session is the common case here: start a fresh
       // session instead of failing the user's message.
+      gate.discard();
       return await runQueryOnce(params, null);
     }
 
-    if (first.ok) return first;
-    if (!SESSION_MISSING_PATTERN.test(first.text)) return first;
+    if (first.ok || first.aborted) {
+      gate.flush();
+      return first;
+    }
+    if (!SESSION_MISSING_PATTERN.test(first.text)) {
+      gate.flush();
+      return first;
+    }
+
+    gate.discard();
   }
 
   return runQueryOnce(params, null);
@@ -197,8 +254,32 @@ function failure(
   kind: AgentErrorKind,
   text: string,
   sessionId: string | null,
+  model: string | null,
 ): RunQueryResult {
-  return { ok: false, text, sessionId, totalCostUsd: null, errorKind: kind };
+  return {
+    ok: false,
+    aborted: false,
+    text,
+    sessionId,
+    totalCostUsd: null,
+    model,
+    errorKind: kind,
+  };
+}
+
+function abortedResult(
+  sessionId: string | null,
+  model: string | null,
+): RunQueryResult {
+  return {
+    ok: false,
+    aborted: true,
+    text: "Stopped.",
+    sessionId,
+    totalCostUsd: null,
+    model,
+    errorKind: "none",
+  };
 }
 
 async function runQueryOnce(
@@ -231,8 +312,31 @@ async function runQueryOnce(
     },
     env,
     maxTurns: 60,
+    // Text/thinking deltas. The complete assistant message still follows, so
+    // tool input and the final answer are always taken from it.
+    includePartialMessages: true,
+    ...(params.abortController ? { abortController: params.abortController } : {}),
     ...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
     ...(resume ? { resume } : {}),
+  };
+
+  const adapter = new AgentSdkEventAdapter({
+    textDeltas: true,
+    fallbackModel: params.model,
+    emit: (event) => params.onEvent?.(event),
+  });
+
+  const finish = (result: RunQueryResult): RunQueryResult => {
+    adapter.finish({
+      ok: result.ok,
+      aborted: result.aborted,
+      text: result.text,
+      model: result.model,
+      costUsd: result.totalCostUsd,
+      sessionId: result.sessionId,
+      errorKind: result.errorKind,
+    });
+    return result;
   };
 
   let sessionId: string | null = resume;
@@ -246,79 +350,93 @@ async function runQueryOnce(
 
   const stream = query({ prompt: params.prompt, options });
 
-  for await (const message of stream) {
-    if (message.type === "system" && message.subtype === "init") {
-      sessionId = message.session_id;
-      continue;
-    }
+  try {
+    for await (const message of stream) {
+      adapter.push(message);
 
-    if (message.type === "assistant") {
-      if (message.error) assistantError += `\n${message.error}`;
+      if (message.type === "assistant") {
+        if (message.error) assistantError += `\n${message.error}`;
+        continue;
+      }
 
-      const blocks = (message.message as unknown as AssistantMessageShape).content;
-      if (Array.isArray(blocks)) {
-        for (const raw of blocks) {
-          const block = raw as AssistantContentBlock;
-          if (block.type === "tool_use" && typeof block.name === "string") {
-            params.onStatus?.(statusForTool(block.name));
-          }
+      if (message.type === "result") {
+        sawResult = true;
+        isError = message.is_error;
+        if (typeof message.session_id === "string" && message.session_id.length > 0) {
+          sessionId = message.session_id;
+        }
+        if (typeof message.total_cost_usd === "number") {
+          totalCostUsd = message.total_cost_usd;
+        }
+
+        if (message.subtype === "success") {
+          resultText = message.result ?? "";
+          apiErrorStatus = message.api_error_status ?? null;
+        } else {
+          errorDetail = (message.errors ?? []).join("\n");
         }
       }
-      continue;
+    }
+  } catch (err) {
+    // Abort is a normal outcome, not a failure: the stop button/!stop asked
+    // for it, and the session stays usable for the next message.
+    if (params.abortController?.signal.aborted) {
+      return finish(abortedResult(adapter.sessionId ?? sessionId, adapter.effectiveModel));
     }
 
-    if (message.type === "result") {
-      sawResult = true;
-      isError = message.is_error;
-      if (typeof message.session_id === "string" && message.session_id.length > 0) {
-        sessionId = message.session_id;
-      }
-      if (typeof message.total_cost_usd === "number") {
-        totalCostUsd = message.total_cost_usd;
-      }
+    // The CLI can exit non-zero right after writing its (error) result; the SDK
+    // then rethrows the same text ("Claude Code returned an error result: …").
+    // Once a result arrived the outcome is known, so keep its session id, cost
+    // and classification instead of degrading to a bare thrown error.
+    if (!sawResult) throw err;
+  }
 
-      if (message.subtype === "success") {
-        resultText = message.result ?? "";
-        apiErrorStatus = message.api_error_status ?? null;
-      } else {
-        errorDetail = message.errors.join("\n");
-      }
-    }
+  if (adapter.sessionId) sessionId = adapter.sessionId;
+  const effectiveModel = adapter.effectiveModel ?? params.model;
+
+  if (params.abortController?.signal.aborted) {
+    return finish(abortedResult(sessionId, effectiveModel));
   }
 
   const detail = `${assistantError}\n${errorDetail}\n${resultText}`;
   const errorKind = classifyFailure(apiErrorStatus, detail);
 
   if (!sawResult) {
-    return {
+    return finish({
       ok: false,
+      aborted: false,
       text: "The agent stopped before producing a result.",
       sessionId,
       totalCostUsd,
+      model: effectiveModel,
       errorKind,
-    };
+    });
   }
 
   if (isError) {
-    return {
+    return finish({
       ok: false,
+      aborted: false,
       text: errorDetail || resultText || "The agent reported an error.",
       sessionId,
       totalCostUsd,
+      model: effectiveModel,
       errorKind,
-    };
+    });
   }
 
   // Successful runs are never reclassified from their answer text: Claude may
   // legitimately talk about rate limits or expired tokens in a normal reply.
   const text = resultText.trim();
-  return {
+  return finish({
     ok: true,
+    aborted: false,
     text: text.length > 0 ? text : "(Claude returned an empty response.)",
     sessionId,
     totalCostUsd,
+    model: effectiveModel,
     errorKind: "none",
-  };
+  });
 }
 
 function errorText(err: unknown): string {

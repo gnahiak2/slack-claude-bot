@@ -35,7 +35,18 @@ export interface UserRecord {
   /** Sealed credential (JSON string produced by crypto.sealForUser). */
   sealed: string;
   updatedAt: string;
+  /**
+   * When the credential was saved. Records written before this field existed
+   * have no value; the App Home then simply shows no date.
+   */
+  savedAt?: string;
 }
+
+/** What the store knows about a user's credential, without handing out a token. */
+export type CredentialRead =
+  | { state: "missing" }
+  | { state: "unreadable" }
+  | { state: "ok"; token: string; savedAt: string | null };
 
 export interface SessionRecord {
   sessionId: string;
@@ -220,8 +231,18 @@ export class UserStore {
    * token is used; nothing is cached.
    */
   async getToken(userId: string): Promise<string | null> {
+    const read = await this.readCredential(userId);
+    return read.state === "ok" ? read.token : null;
+  }
+
+  /**
+   * The credential state for the App Home: missing, unreadable (wrong key,
+   * tampered record), or readable with its `savedAt`. Only `ok` carries token
+   * material, and the caller decides what (never all of it) to render.
+   */
+  async readCredential(userId: string): Promise<CredentialRead> {
     const record = this.users[userId];
-    if (!record) return null;
+    if (!record) return { state: "missing" };
 
     let opened: OpenedCredential;
     try {
@@ -233,7 +254,7 @@ export class UserStore {
         `could not decrypt credential for user=${userId}: ${errorMessage(err)}; ` +
           "treating the user as logged out (they need /claude-login)",
       );
-      return null;
+      return { state: "unreadable" };
     }
 
     if (opened.needsRotation) {
@@ -248,7 +269,11 @@ export class UserStore {
       );
     }
 
-    return opened.token;
+    return {
+      state: "ok",
+      token: opened.token,
+      savedAt: typeof record.savedAt === "string" ? record.savedAt : null,
+    };
   }
 
   has(userId: string): boolean {
@@ -258,11 +283,13 @@ export class UserStore {
   async setToken(userId: string, token: string): Promise<void> {
     if (!isSafeSlackId(userId)) throw new Error("Invalid Slack user id");
     await this.mutex.run(async () => {
+      const now = new Date().toISOString();
       this.users = {
         ...this.users,
         [userId]: {
           sealed: sealForUser(this.ring, userId, token),
-          updatedAt: new Date().toISOString(),
+          updatedAt: now,
+          savedAt: now,
         },
       };
       await this.persist();
@@ -320,6 +347,8 @@ export class UserStore {
         next[userId] = {
           sealed: sealForUser(this.ring, userId, opened.token),
           updatedAt: new Date().toISOString(),
+          // Rotation re-seals the same credential: it was not saved again.
+          ...(record.savedAt ? { savedAt: record.savedAt } : {}),
         };
         report.reencrypted += 1;
       }
@@ -350,6 +379,8 @@ export class UserStore {
         [userId]: {
           sealed: sealForUser(this.ring, userId, token),
           updatedAt: new Date().toISOString(),
+          // A rotation is not a new save: keep the original date.
+          ...(current.savedAt ? { savedAt: current.savedAt } : {}),
         },
       };
       await this.persist();
@@ -428,6 +459,13 @@ export class SessionStore {
       }
       return removed;
     });
+  }
+
+  /** How many thread sessions this user owns (App Home). */
+  countForUser(userId: string): number {
+    return Object.values(this.sessions).filter(
+      (record) => record.ownerUserId === userId,
+    ).length;
   }
 
   private persist(): Promise<void> {

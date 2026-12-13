@@ -4,6 +4,8 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 import { publicErrorText, runQuery } from "./agent.js";
+import { doneFooter } from "./activity.js";
+import { type BangCommand, parseBangCommand, stripMention } from "./commands.js";
 import {
   classifyToken,
   describeAllowedCredentialTypes,
@@ -14,6 +16,16 @@ import {
 } from "./credentials.js";
 import { DedupeStore } from "./dedupe.js";
 import { classifyError, failureMessage } from "./errors.js";
+import {
+  HOME_CONNECT_ACTION_ID,
+  HOME_DISCONNECT_ACTION_ID,
+  HOME_MODEL_SELECT_ACTION_ID,
+  HOME_RESET_ACTION_ID,
+  type HomeCredential,
+  homeActor,
+  homeView,
+  maskCredential,
+} from "./home.js";
 import { registerKeyRing } from "./keys.js";
 import {
   LOGIN_STORE_FAILED_TEXT,
@@ -26,14 +38,36 @@ import {
 } from "./login.js";
 import { log, logError, makeBoltLogger } from "./logging.js";
 import {
+  MODEL_SELECT_ACTION_ID,
+  buildModelPolicy,
+  extractModelFlag,
+  isDefaultKeyword,
+  modelCurrentText,
+  modelPickerBlocks,
+  modelRejectionMessage,
+  modelResetText,
+  modelSavedText,
+  modelSetText,
+  resolveModel,
+} from "./models.js";
+import { PrefsStore } from "./prefs.js";
+import {
   agentSandboxAvailable,
   ensureAgentDirs,
   type AgentDirs,
   prepareRuntimeDirs,
 } from "./privileges.js";
+import {
+  LiveRun,
+  RunRegistry,
+  StatusSetter,
+  STOP_ACTION_ID,
+  parseActivitySteps,
+  parseBooleanFlag,
+} from "./live.js";
 import { redact, registerSecret } from "./redact.js";
 import { loadRuntimeSecrets } from "./secrets.js";
-import { markdownToMrkdwn, splitForSlack } from "./slackFormat.js";
+import { markdownToMrkdwn, replyChunks, splitForSlack } from "./slackFormat.js";
 import {
   buildThreadContext,
   type SlackThreadMessage,
@@ -52,19 +86,17 @@ import {
   sessionKey,
 } from "./store.js";
 
-const PLACEHOLDER = ":hourglass_flowing_sand: thinking…";
-const STATUS_MIN_INTERVAL_MS = 2000;
 const THREAD_CONTEXT_MAX_CHARS = 20_000;
 const THREAD_REPLY_PAGE_LIMIT = 50;
 const THREAD_REPLY_MAX_PAGES = 6;
 
 const DATA_DIR = path.resolve(process.env.DATA_DIR ?? "data");
 const WORKSPACES_DIR = path.resolve(process.env.WORKSPACES_DIR ?? "workspaces");
-const MODEL = process.env.CLAUDE_MODEL?.trim() || "claude-opus-5-5";
 const USERS_FILE = path.join(DATA_DIR, "users.json");
 const SESSIONS_FILE = path.join(DATA_DIR, "sessions.json");
 const UIDS_FILE = path.join(DATA_DIR, "uids.json");
 const DEDUPE_FILE = path.join(DATA_DIR, "dedupe.json");
+const PREFS_FILE = path.join(DATA_DIR, "prefs.json");
 
 function parseLogLevel(raw: string | undefined): LogLevel {
   switch ((raw ?? "").trim().toLowerCase()) {
@@ -89,23 +121,21 @@ function parseAllowedUsers(): Set<string> {
   );
 }
 
-/** Strip a bot mention like `<@U123>` / `<@U123|bot>` from message text. */
-function stripMention(text: string, botUserId: string): string {
-  if (!botUserId) return text.trim();
-  const escaped = botUserId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const mention = new RegExp(`<@${escaped}(?:\\|[^>]*)?>`, "g");
-  return text
-    .replace(mention, " ")
-    .replace(/[ \t]{2,}/g, " ")
-    .trim();
-}
-
 /** One line per attached file for the prompt. */
 function describeUploads(ts: string, saved: SavedUpload[]): string {
   const parts = saved.map(
     (file) => `${file.relPath} (${file.mimetype}, ${formatBytes(file.size)})`,
   );
   return `The user attached files: ${parts.join(", ")}`;
+}
+
+/**
+ * Failure details can mention the agent's absolute workspace path. Slack only
+ * needs the relative part, so strip the prefix before it is shown.
+ */
+function withoutWorkspacePath(text: string, workspaceDir: string): string {
+  if (workspaceDir.length === 0) return text;
+  return text.split(workspaceDir).join(".");
 }
 
 // ---------------------------------------------------------------------------
@@ -133,21 +163,6 @@ function enqueue<T>(key: string, fn: () => Promise<T>): Promise<T> {
 // ---------------------------------------------------------------------------
 // Slack helpers
 // ---------------------------------------------------------------------------
-
-async function replaceMessage(
-  client: WebClient,
-  channel: string,
-  ts: string,
-  text: string,
-): Promise<boolean> {
-  try {
-    await client.chat.update({ channel, ts, text });
-    return true;
-  } catch (err) {
-    log(`chat.update failed: ${publicErrorText(err)}`);
-    return false;
-  }
-}
 
 async function postInThread(
   client: WebClient,
@@ -209,6 +224,13 @@ async function fetchThreadMessages(
 // ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
+  // Model policy first: a CLAUDE_MODEL that is not in ALLOWED_MODELS (or a
+  // malformed ALLOWED_MODELS) is a configuration error, not a runtime one.
+  const modelPolicy = buildModelPolicy({
+    allowedModels: process.env.ALLOWED_MODELS,
+    defaultModel: process.env.CLAUDE_MODEL,
+  });
+
   // Fail fast on bad configuration before touching Slack: every secret comes
   // from a file (or, only for local dev, from the environment when
   // ALLOW_INSECURE_ENV_SECRETS=1), and is kept in memory only.
@@ -254,6 +276,12 @@ async function main(): Promise<void> {
   await sessions.init();
   const dedupe = new DedupeStore(DEDUPE_FILE);
   await dedupe.init();
+  const prefs = new PrefsStore(PREFS_FILE);
+  await prefs.init();
+
+  log(
+    `models: default=${modelPolicy.defaultModel} allowed=${modelPolicy.allowed.join(", ")}`,
+  );
 
   log(
     `agent sandbox ${agentSandboxAvailable() ? "active" : "inactive"} ` +
@@ -271,7 +299,74 @@ async function main(): Promise<void> {
   });
 
   const client = app.client;
+
+  // Live rendering knobs. The plan always works; native text streaming is best
+  // effort and falls back to chat.update on the first error.
+  const activitySteps = parseActivitySteps(process.env.ACTIVITY_STEPS);
+  const streamResponses = parseBooleanFlag(process.env.STREAM_RESPONSES, true);
+  const nativeStreaming = parseBooleanFlag(process.env.STREAM_NATIVE, true);
+  const runs = new RunRegistry();
+  const status = new StatusSetter(client, log);
+
   let botUserId = "";
+  let botTeamId = "";
+
+  // -- App Home -------------------------------------------------------------
+
+  /**
+   * The credential state shown on Home. The raw token is read here and
+   * immediately reduced to a kind plus a bounded masked preview: nothing else
+   * leaves this function.
+   */
+  async function homeCredential(userId: string): Promise<HomeCredential> {
+    const read = await users.readCredential(userId);
+    if (read.state === "missing") return { state: "not_connected" };
+    if (read.state === "unreadable") return { state: "unavailable" };
+
+    const kind = classifyToken(read.token);
+    // A stored value that no longer looks like a credential cannot be used at
+    // run time either; offer the same "connect again" path as a damaged record.
+    if (kind === null) return { state: "unavailable" };
+
+    const masked = maskCredential(read.token);
+    if (!isCredentialTypeAllowed(kind, allowedCredentialTypes)) {
+      return { state: "disallowed", kind, masked };
+    }
+    return { state: "connected", kind, masked, savedAt: read.savedAt };
+  }
+
+  /**
+   * Rebuild and publish this user's Home tab. Every open and every change calls
+   * this: it reads the stores fresh, so the view can never go stale, and each
+   * section is dropped individually if it fails to build.
+   */
+  async function publishHome(userId: string): Promise<void> {
+    if (!isSafeSlackId(userId)) return;
+    try {
+      const credential = await homeCredential(userId);
+      const savedModel = prefs.getModel(userId);
+      const resolution = resolveModel({ preference: savedModel, policy: modelPolicy });
+
+      const blocks = homeView({
+        userId,
+        credential,
+        model: {
+          current: resolution.ok ? resolution.model : modelPolicy.defaultModel,
+          usingDefault: savedModel === null,
+          policy: modelPolicy,
+        },
+        sessions: sessions.countForUser(userId),
+        allowed: allowedCredentialTypes,
+      });
+
+      await client.views.publish({
+        user_id: userId,
+        view: { type: "home", blocks },
+      });
+    } catch (err) {
+      log(`could not publish App Home for user=${userId}: ${publicErrorText(err)}`);
+    }
+  }
 
   // -- duplicate delivery guard ---------------------------------------------
 
@@ -294,10 +389,12 @@ async function main(): Promise<void> {
     channel: string;
     threadTs: string;
     triggerTs: string;
+    teamId: string;
+    isDm: boolean;
     text: string;
     files: SlackFileLike[];
   }): Promise<void> {
-    const { userId, channel, threadTs, triggerTs, text, files } = args;
+    const { userId, channel, threadTs, triggerTs, teamId, isDm, text, files } = args;
     const threadKey = `${channel}:${threadTs}`;
 
     if (allowedUsers.size > 0 && !allowedUsers.has(userId)) {
@@ -347,6 +444,40 @@ async function main(): Promise<void> {
         channel,
         threadTs,
         disallowedCredentialMessage(credentialKind, allowedCredentialTypes),
+      );
+      return;
+    }
+
+    // A leading `--model <alias|id>` overrides the saved preference for this
+    // run only. It is stripped here, so the prompt never sees it.
+    const modelFlag = extractModelFlag(text);
+    const hasModelFlag = modelFlag.missingValue || modelFlag.value !== null;
+
+    const resolution = modelFlag.missingValue
+      ? {
+          ok: false as const,
+          source: "flag" as const,
+          message: modelRejectionMessage("", modelPolicy, "flag"),
+        }
+      : resolveModel({
+          flag: modelFlag.value,
+          preference: prefs.getModel(userId),
+          policy: modelPolicy,
+        });
+
+    if (!resolution.ok) {
+      await postInThread(client, channel, threadTs, resolution.message);
+      return;
+    }
+
+    const model = resolution.model;
+
+    if (hasModelFlag && modelFlag.text.length === 0 && files.length === 0) {
+      await postInThread(
+        client,
+        channel,
+        threadTs,
+        `:gear: This run is set to \`${model}\`, but there's no message. Ask me something and I'll use it.`,
       );
       return;
     }
@@ -417,8 +548,8 @@ async function main(): Promise<void> {
     const promptParts: string[] = [];
     if (contextText.length > 0) promptParts.push(contextText);
 
-    const body = text.trim().length > 0
-      ? text.trim()
+    const body = modelFlag.text.length > 0
+      ? modelFlag.text
       : "Look at the attached file(s).";
     promptParts.push(body);
 
@@ -428,88 +559,97 @@ async function main(): Promise<void> {
     }
     const prompt = promptParts.join("\n\n");
 
-    let placeholderTs: string | null = null;
-    let lastStatusAt = 0;
-    let statusChain: Promise<unknown> = Promise.resolve();
-
-    const onStatus = (status: string): void => {
-      const ts = placeholderTs;
-      if (!ts) return;
-      const now = Date.now();
-      if (now - lastStatusAt < STATUS_MIN_INTERVAL_MS) return;
-      lastStatusAt = now;
-      // Serialize updates so they can never land out of order.
-      statusChain = statusChain
-        .then(() =>
-          replaceMessage(client, channel, ts, `:hourglass_flowing_sand: ${status}…`),
-        )
-        .catch(() => undefined);
-    };
+    const live = new LiveRun({
+      client,
+      channel,
+      threadTs,
+      userId,
+      teamId,
+      isDm,
+      model,
+      workspaceDir: agent.workspaceDir,
+      activitySteps,
+      streamResponses,
+      nativeStreaming,
+      registry: runs,
+      status,
+      log,
+    });
 
     try {
-      placeholderTs = await postInThread(client, channel, threadTs, PLACEHOLDER);
+      await live.start();
 
       const result = await runQuery({
         prompt,
         agent,
         token,
-        model: MODEL,
+        model,
         resumeSessionId: existing?.sessionId ?? null,
-        onStatus,
+        onEvent: (event) => live.onEvent(event),
+        abortController: live.controller,
       });
 
-      await statusChain;
-
-      if (result.sessionId && result.ok) {
+      // An aborted run still owns a real session (the CLI wrote it at init), so
+      // keep it: the next message in this thread must resume, not restart.
+      if (result.sessionId && (result.ok || result.aborted)) {
         await sessions.set(key, result.sessionId, userId);
         log(
-          `thread ${threadKey} ok user=${userId} uid=${uid} session=${result.sessionId.slice(0, 8)} cost=${
-            result.totalCostUsd ?? "?"
-          }`,
+          `thread ${threadKey} ${result.aborted ? "stopped" : "ok"} user=${userId} uid=${uid} model=${
+            result.model ?? model
+          } session=${result.sessionId.slice(0, 8)} cost=${result.totalCostUsd ?? "?"}`,
         );
       }
 
+      if (result.aborted) {
+        // Show what had already streamed, without a footer: the answer is
+        // incomplete by definition. The closing note says who ended the run.
+        const partial = live.answerText.trim();
+        const chunks =
+          partial.length > 0
+            ? splitForSlack(markdownToMrkdwn(redact(partial)))
+            : [];
+        chunks.push(
+          live.stoppedByUser
+            ? "_stopped._"
+            : "_that run stopped before I finished. ask again to pick it back up._",
+        );
+        await live.finish({ state: "stopped", chunks });
+        return;
+      }
+
       if (!result.ok) {
-        const detail = publicErrorText(new Error(result.text));
+        const detail = withoutWorkspacePath(
+          publicErrorText(new Error(result.text)),
+          agent.workspaceDir,
+        );
         const failureText = failureMessage(
           result.errorKind,
           detail,
           describeCredentialKind(credentialKind),
         );
-        const updated = placeholderTs
-          ? await replaceMessage(client, channel, placeholderTs, failureText)
-          : false;
-        if (!updated) await postInThread(client, channel, threadTs, failureText);
+        await live.finish({ state: "failed", chunks: [failureText] });
         return;
       }
 
-      // Claude's answer is redacted too: the agent env holds this user's token,
-      // and a reply must never echo it into a channel.
-      const mrkdwn = markdownToMrkdwn(redact(result.text));
-      const chunks = splitForSlack(mrkdwn);
-      const first = chunks[0] ?? "(Claude returned an empty response.)";
-
-      const updated = placeholderTs
-        ? await replaceMessage(client, channel, placeholderTs, first)
-        : false;
-      if (!updated) await postInThread(client, channel, threadTs, first);
-
-      for (const chunk of chunks.slice(1)) {
-        await postInThread(client, channel, threadTs, chunk);
-      }
+      // The streaming path and this path share replyChunks(), so the final
+      // message is identical whether or not it streamed: redact, mrkdwn,
+      // split, and one `_done in … · model_` footer on the last message.
+      const effectiveModel = result.model ?? model;
+      const footer = doneFooter(live.elapsedMs, effectiveModel);
+      await live.finish({
+        state: "ok",
+        chunks: replyChunks(result.text, footer),
+        model: effectiveModel,
+        tail: `\n\n${footer}`,
+      });
     } catch (err) {
-      const raw = publicErrorText(err);
+      const raw = withoutWorkspacePath(publicErrorText(err), agent.workspaceDir);
       const failureText = failureMessage(
         classifyError(raw),
         raw,
         describeCredentialKind(credentialKind),
       );
-      const updated = placeholderTs
-        ? await replaceMessage(client, channel, placeholderTs, failureText)
-        : false;
-      if (!updated) {
-        await postInThread(client, channel, threadTs, failureText).catch(() => undefined);
-      }
+      await live.finish({ state: "failed", chunks: [failureText] });
       log(`thread ${threadKey} failed user=${userId}: ${raw}`);
     }
   }
@@ -519,6 +659,8 @@ async function main(): Promise<void> {
     channel: string;
     threadTs: string;
     triggerTs: string;
+    teamId: string;
+    isDm: boolean;
     text: string | undefined;
     files?: SlackFileLike[];
   }): Promise<void> | null {
@@ -535,12 +677,173 @@ async function main(): Promise<void> {
         channel: args.channel,
         threadTs: args.threadTs,
         triggerTs: args.triggerTs,
+        teamId: args.teamId,
+        isDm: args.isDm,
         text,
         files,
       }),
     ).catch((err: unknown) => {
       log(`thread ${queueKey} unhandled failure: ${publicErrorText(err)}`);
     });
+  }
+
+  /**
+   * `!stop` typed in the thread. Only the user who started the run can stop it;
+   * anyone else is ignored (no reply, so it cannot be used to spam a thread).
+   */
+  async function stopInThread(
+    channel: string,
+    threadTs: string,
+    userId: string,
+  ): Promise<void> {
+    const outcome = runs.stopByThread(channel, threadTs, userId);
+    if (outcome === "stopped") {
+      await postInThread(
+        client,
+        channel,
+        threadTs,
+        ":octagonal_sign: Stopping this run…",
+      ).catch(() => undefined);
+      log(`stop requested by user=${userId} in ${channel}:${threadTs}`);
+    }
+  }
+
+  /**
+   * Reply to one user only, in the same channel and thread. Used by `!model`, so
+   * a shared channel never sees anyone's model picker or confirmation.
+   */
+  async function replyEphemeral(args: {
+    channel: string;
+    threadTs: string;
+    userId: string;
+    text: string;
+    blocks?: ReturnType<typeof modelPickerBlocks>;
+  }): Promise<void> {
+    try {
+      await client.chat.postEphemeral({
+        channel: args.channel,
+        user: args.userId,
+        thread_ts: args.threadTs,
+        text: args.text,
+        ...(args.blocks ? { blocks: args.blocks } : {}),
+      });
+    } catch (err) {
+      log(
+        `could not post an ephemeral reply in ${args.channel}:${args.threadTs}: ${publicErrorText(err)}`,
+      );
+    }
+  }
+
+  /**
+   * `!model` typed in a conversation. It saves the same per-user preference as
+   * `/claude-model` (not a per-thread setting); `--model` stays the one-off
+   * override. The picker is the same `static_select` as the slash command, and
+   * its action is handled by the `MODEL_SELECT_ACTION_ID` listener: block
+   * actions on an ephemeral message carry a `response_url`, and `respond()` with
+   * `replace_original` edits that ephemeral message in place.
+   *
+   * No Claude credential is needed to pick a model, so this never checks for
+   * login. It does honour ALLOWED_SLACK_USER_IDS.
+   */
+  async function modelCommand(args: {
+    channel: string;
+    threadTs: string;
+    userId: string;
+    argument: string;
+  }): Promise<void> {
+    const { channel, threadTs, userId, argument } = args;
+
+    if (allowedUsers.size > 0 && !allowedUsers.has(userId)) {
+      await replyEphemeral({
+        channel,
+        threadTs,
+        userId,
+        text: "Sorry — this bot is limited to an approved list of users. Ask an admin to add your Slack user ID.",
+      });
+      return;
+    }
+
+    if (!isSafeSlackId(userId)) return;
+
+    const saved = prefs.getModel(userId);
+
+    // No argument: the picker, with the current model preselected.
+    if (argument.length === 0) {
+      const resolution = resolveModel({ preference: saved, policy: modelPolicy });
+      const current = resolution.ok ? resolution.model : modelPolicy.defaultModel;
+      await replyEphemeral({
+        channel,
+        threadTs,
+        userId,
+        text: modelCurrentText({
+          current,
+          usingDefault: saved === null,
+          policy: modelPolicy,
+        }),
+        blocks: modelPickerBlocks(current, modelPolicy),
+      });
+      return;
+    }
+
+    if (isDefaultKeyword(argument)) {
+      await prefs.clearModel(userId).catch((err: unknown) => {
+        log(`could not clear model preference for user=${userId}: ${publicErrorText(err)}`);
+      });
+      await replyEphemeral({
+        channel,
+        threadTs,
+        userId,
+        text: modelResetText(modelPolicy),
+      });
+      log(`model preference cleared for user=${userId}`);
+      await publishHome(userId);
+      return;
+    }
+
+    const resolution = resolveModel({ flag: argument, policy: modelPolicy });
+    if (!resolution.ok) {
+      await replyEphemeral({
+        channel,
+        threadTs,
+        userId,
+        text: modelRejectionMessage(argument, modelPolicy, "bang"),
+      });
+      return;
+    }
+
+    try {
+      await prefs.setModel(userId, resolution.model);
+    } catch (err) {
+      log(`could not save model preference for user=${userId}: ${publicErrorText(err)}`);
+      await replyEphemeral({
+        channel,
+        threadTs,
+        userId,
+        text: ":warning: I couldn't save that. Please try `!model` again.",
+      });
+      return;
+    }
+
+    await replyEphemeral({
+      channel,
+      threadTs,
+      userId,
+      text: modelSetText(resolution.model, modelPolicy),
+    });
+    log(`model preference saved for user=${userId} model=${resolution.model}`);
+    await publishHome(userId);
+  }
+
+  /** Route a parsed `!stop` / `!model` message. Both are claimed before this. */
+  async function runBangCommand(
+    command: BangCommand,
+    args: { channel: string; threadTs: string; userId: string },
+  ): Promise<void> {
+    if (command.kind === "stop") {
+      await stopInThread(args.channel, args.threadTs, args.userId);
+      return;
+    }
+    await modelCommand({ ...args, argument: command.argument });
   }
 
   async function migrateExistingWorkspaces(store: UidStore): Promise<void> {
@@ -568,7 +871,7 @@ async function main(): Promise<void> {
 
   // -- triggers -------------------------------------------------------------
 
-  app.event("app_mention", async ({ event }) => {
+  app.event("app_mention", async ({ event, context }) => {
     const mention = event as unknown as {
       channel: string;
       user?: string;
@@ -590,6 +893,18 @@ async function main(): Promise<void> {
     const text = stripMention(mention.text ?? "", botUserId);
     const files = mention.files ?? [];
 
+    // `@Claude !stop` / `@Claude !model` work in a channel as well as the bare
+    // command in the thread.
+    const command = parseBangCommand(text);
+    if (command && mention.user) {
+      await runBangCommand(command, {
+        channel: mention.channel,
+        threadTs,
+        userId: mention.user,
+      });
+      return;
+    }
+
     if (text.length === 0 && files.length === 0) {
       await postInThread(
         client,
@@ -605,12 +920,14 @@ async function main(): Promise<void> {
       channel: mention.channel,
       threadTs,
       triggerTs: mention.ts,
+      teamId: context.teamId ?? botTeamId,
+      isDm: false,
       text,
       files,
     });
   });
 
-  app.event("message", async ({ event }) => {
+  app.event("message", async ({ event, context }) => {
     const message = event as unknown as {
       subtype?: string;
       channel: string;
@@ -623,15 +940,12 @@ async function main(): Promise<void> {
       files?: SlackFileLike[];
     };
 
-    // DMs only. Plain messages and user file uploads are accepted; edits,
-    // joins and other subtypes are ignored.
-    if (message.channel_type !== "im") return;
+    // Plain messages and user file uploads are accepted; edits, joins and
+    // other subtypes are ignored.
     if (message.subtype !== undefined && message.subtype !== "file_share") return;
     if (message.bot_id) return;
     if (!message.user) return;
     if (botUserId && message.user === botUserId) return;
-
-    if (!(await claimDelivery(message.channel, message.ts))) return;
 
     const threadTs = message.thread_ts ?? message.ts;
     const files = message.files ?? [];
@@ -640,14 +954,143 @@ async function main(): Promise<void> {
     // the dedupe claim processes it, so strip the mention here too.
     const text = stripMention(message.text ?? "", botUserId);
 
+    // `!stop` / `!model` in a DM thread, or in a channel/group thread the bot
+    // can see (message.channels / message.groups subscriptions).
+    const isThreadSurface =
+      message.channel_type === "im" ||
+      message.channel_type === "channel" ||
+      message.channel_type === "group";
+
+    const command = parseBangCommand(text);
+    if (isThreadSurface && command) {
+      if (!(await claimDelivery(message.channel, message.ts))) return;
+      await runBangCommand(command, {
+        channel: message.channel,
+        threadTs,
+        userId: message.user,
+      });
+      return;
+    }
+
+    // Every other message is only handled in DMs.
+    if (message.channel_type !== "im") return;
+    if (!(await claimDelivery(message.channel, message.ts))) return;
+
     await toPrompt({
       userId: message.user,
       channel: message.channel,
       threadTs,
       triggerTs: message.ts,
+      teamId: context.teamId ?? botTeamId,
+      isDm: true,
       text,
       files,
     });
+  });
+
+  // -- stop -----------------------------------------------------------------
+
+  app.action(STOP_ACTION_ID, async ({ ack, body, action, respond }) => {
+    await ack();
+
+    const userId = (body as { user?: { id?: string } }).user?.id ?? "";
+    const runId = (action as unknown as { value?: string }).value ?? "";
+    const outcome = runs.stopById(runId, userId);
+
+    if (outcome === "not-owner") {
+      await respond({
+        response_type: "ephemeral",
+        text: "Only the person who started this run can stop it.",
+      }).catch(() => undefined);
+      return;
+    }
+
+    if (outcome === "stopped") {
+      await respond({
+        response_type: "ephemeral",
+        text: ":octagonal_sign: Stopping this run…",
+      }).catch(() => undefined);
+      log(`stop requested from the button by user=${userId}`);
+    }
+  });
+
+  // -- App Home interactions ------------------------------------------------
+
+  app.event("app_home_opened", async ({ event }) => {
+    const opened = event as unknown as { user?: string; tab?: string };
+    // Republish on every open (both tabs) so the view is never stale.
+    if (opened.user) await publishHome(opened.user);
+  });
+
+  /**
+   * Connect / Replace token: the exact same modal as `/claude-login`, opened
+   * from a Home button. The identity is `body.user.id`, never a button value.
+   */
+  app.action(HOME_CONNECT_ACTION_ID, async ({ ack, body, client: actionClient }) => {
+    await ack();
+    const userId = homeActor(body);
+    const triggerId = (body as { trigger_id?: string }).trigger_id;
+    if (!userId || !triggerId) return;
+
+    try {
+      await actionClient.views.open({
+        trigger_id: triggerId,
+        view: loginView(userId, allowedCredentialTypes),
+      });
+    } catch (err) {
+      log(`views.open from App Home failed: ${publicErrorText(err)}`);
+    }
+  });
+
+  app.action(HOME_DISCONNECT_ACTION_ID, async ({ ack, body }) => {
+    await ack();
+    const userId = homeActor(body);
+    if (!userId) return;
+
+    const removed = await users.deleteToken(userId).catch(() => false);
+    log(`credential removed from App Home for user=${userId} (existed=${removed})`);
+    await publishHome(userId);
+  });
+
+  app.action(HOME_RESET_ACTION_ID, async ({ ack, body }) => {
+    await ack();
+    const userId = homeActor(body);
+    if (!userId) return;
+
+    const removed = await sessions.deleteAllForUser(userId).catch(() => 0);
+    log(`sessions reset from App Home for user=${userId} (removed=${removed})`);
+    await publishHome(userId);
+  });
+
+  /**
+   * The Home model picker. Same resolution/saving rules as `/claude-model`; the
+   * only difference is that the whole tab is republished instead of an
+   * ephemeral message being replaced.
+   */
+  app.action(HOME_MODEL_SELECT_ACTION_ID, async ({ ack, body, action }) => {
+    await ack();
+    const userId = homeActor(body);
+    if (!userId) return;
+
+    const selected =
+      (action as unknown as { selected_option?: { value?: string } | null })
+        .selected_option?.value ?? "";
+    const resolution = resolveModel({ flag: selected, policy: modelPolicy });
+
+    if (!resolution.ok) {
+      log(`App Home model selection rejected for user=${userId}`);
+      await publishHome(userId);
+      return;
+    }
+
+    try {
+      await prefs.setModel(userId, resolution.model);
+      log(`model preference saved for user=${userId} model=${resolution.model}`);
+    } catch (err) {
+      log(`could not save model preference for user=${userId}: ${publicErrorText(err)}`);
+    }
+
+    await publishHome(userId);
   });
 
   // -- slash commands -------------------------------------------------------
@@ -698,6 +1141,9 @@ async function main(): Promise<void> {
       await users.setToken(userId, token);
       await directMessage(viewClient, userId, loginSavedText(kind));
       log(`credential stored for user=${userId} kind=${kind}`);
+      // Home may have opened this modal, and either way it must reflect the
+      // new credential on the next look.
+      await publishHome(userId);
     } catch (err) {
       log(`failed to store credential for user=${userId}: ${publicErrorText(err)}`);
       await directMessage(viewClient, userId, LOGIN_STORE_FAILED_TEXT).catch(
@@ -716,6 +1162,7 @@ async function main(): Promise<void> {
         : "You don't have a stored Claude credential.",
     });
     log(`credential removed for user=${body.user_id} (existed=${removed})`);
+    await publishHome(body.user_id);
   });
 
   app.command("/claude-reset", async ({ ack, body, respond }) => {
@@ -729,6 +1176,137 @@ async function main(): Promise<void> {
           : "You have no stored thread sessions.",
     });
     log(`sessions reset for user=${body.user_id} (removed=${removed})`);
+    await publishHome(body.user_id);
+  });
+
+  /**
+   * `/claude-model` — no argument: show the picker; with an argument: save it.
+   * The saved value is per Slack user and applies to every thread.
+   */
+  app.command("/claude-model", async ({ ack, body, respond }) => {
+    await ack();
+
+    const userId = body.user_id;
+    const argument = (body.text ?? "").trim();
+    const saved = prefs.getModel(userId);
+    const current = saved ?? modelPolicy.defaultModel;
+
+    if (argument.length === 0) {
+      await respond({
+        response_type: "ephemeral",
+        text: modelCurrentText({
+          current,
+          usingDefault: saved === null,
+          policy: modelPolicy,
+        }),
+        blocks: modelPickerBlocks(current, modelPolicy),
+      });
+      return;
+    }
+
+    if (isDefaultKeyword(argument)) {
+      await prefs.clearModel(userId).catch((err: unknown) => {
+        log(`could not clear model preference for user=${userId}: ${publicErrorText(err)}`);
+      });
+      await respond({
+        response_type: "ephemeral",
+        text: modelResetText(modelPolicy),
+      });
+      log(`model preference cleared for user=${userId}`);
+      await publishHome(userId);
+      return;
+    }
+
+    const resolution = resolveModel({ flag: argument, policy: modelPolicy });
+    if (!resolution.ok) {
+      await respond({
+        response_type: "ephemeral",
+        text: modelRejectionMessage(argument, modelPolicy, "command"),
+      });
+      return;
+    }
+
+    try {
+      await prefs.setModel(userId, resolution.model);
+    } catch (err) {
+      log(`could not save model preference for user=${userId}: ${publicErrorText(err)}`);
+      await respond({
+        response_type: "ephemeral",
+        text: ":warning: I couldn't save that. Please try `/claude-model` again.",
+      });
+      return;
+    }
+
+    await respond({
+      response_type: "ephemeral",
+      text: modelSavedText(resolution.model, modelPolicy),
+    });
+    log(`model preference saved for user=${userId} model=${resolution.model}`);
+    await publishHome(userId);
+  });
+
+  // The static_select from `/claude-model` and the `!model` picker. The ack must
+  // be immediate; the message is then edited in place through its response_url.
+  // Block actions on an ephemeral message (`chat.postEphemeral`, as used by
+  // `!model`) carry a response_url too, so `respond({ replace_original: true })`
+  // edits that ephemeral message for its user only.
+  app.action(MODEL_SELECT_ACTION_ID, async ({ ack, body, action, respond }) => {
+    await ack();
+
+    const userId = (body as { user?: { id?: string } }).user?.id ?? "";
+    const selected =
+      (action as unknown as { selected_option?: { value?: string } | null })
+        .selected_option?.value ?? "";
+
+    if (!isSafeSlackId(userId)) return;
+
+    const resolution = resolveModel({ flag: selected, policy: modelPolicy });
+    if (!resolution.ok) {
+      await respond({
+        response_type: "ephemeral",
+        text: modelRejectionMessage(selected, modelPolicy, "command"),
+      }).catch(() => undefined);
+      return;
+    }
+
+    try {
+      await prefs.setModel(userId, resolution.model);
+    } catch (err) {
+      log(`could not save model preference for user=${userId}: ${publicErrorText(err)}`);
+      await respond({
+        response_type: "ephemeral",
+        text: ":warning: I couldn't save that. Please try `/claude-model` again.",
+      }).catch(() => undefined);
+      return;
+    }
+
+    log(`model preference saved for user=${userId} model=${resolution.model}`);
+
+    try {
+      // Replace the picker with the confirmation plus the updated picker, so
+      // the ephemeral message never shows a stale selection.
+      await respond({
+        replace_original: true,
+        response_type: "ephemeral",
+        text: modelSavedText(resolution.model, modelPolicy),
+        blocks: [
+          {
+            type: "section",
+            text: { type: "mrkdwn", text: modelSavedText(resolution.model, modelPolicy) },
+          },
+          ...modelPickerBlocks(resolution.model, modelPolicy),
+        ],
+      });
+    } catch (err) {
+      // An expired response_url (an old message) cannot be replaced: confirm
+      // in a DM instead of leaving the click unanswered.
+      log(`could not update model picker: ${publicErrorText(err)}`);
+      await directMessage(client, userId, modelSavedText(resolution.model, modelPolicy)).catch(
+        () => undefined,
+      );
+    }
+
+    await publishHome(userId);
   });
 
   // -- lifecycle ------------------------------------------------------------
@@ -738,15 +1316,16 @@ async function main(): Promise<void> {
   try {
     const identity = await app.client.auth.test();
     botUserId = (identity.user_id as string | undefined) ?? "";
+    botTeamId = identity.team_id ?? "";
     log(`connected as ${identity.user ?? "unknown"} (${botUserId || "unknown id"})`);
   } catch (err) {
     log(`auth.test failed: ${publicErrorText(err)}`);
   }
 
   log(
-    `ready (model=${MODEL}, allowedUsers=${
+    `ready (model=${modelPolicy.defaultModel}, models=${modelPolicy.allowed.length}, allowedUsers=${
       allowedUsers.size === 0 ? "all" : allowedUsers.size
-    }, credentials=${describeAllowedCredentialTypes(allowedCredentialTypes)}, data=${DATA_DIR}, workspaces=${WORKSPACES_DIR})`,
+    }, credentials=${describeAllowedCredentialTypes(allowedCredentialTypes)}, activitySteps=${activitySteps}, stream=${streamResponses ? "on" : "off"}, nativeStream=${nativeStreaming ? "auto" : "off"}, data=${DATA_DIR}, workspaces=${WORKSPACES_DIR})`,
   );
 
   const shutdown = async (signal: string): Promise<void> => {

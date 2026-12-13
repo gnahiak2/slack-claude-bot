@@ -7,7 +7,7 @@
  * Slack reply cares about. Pure functions only, so this is unit-tested.
  */
 
-export type AgentErrorKind = "auth" | "rate_limit" | "overloaded" | "none";
+export type AgentErrorKind = "auth" | "rate_limit" | "overloaded" | "model" | "none";
 
 interface Pattern {
   kind: AgentErrorKind;
@@ -16,7 +16,9 @@ interface Pattern {
 
 /**
  * Order matters: the first matching pattern wins. Auth first, because an
- * "invalid x-api-key" body must never be reported as a usage limit.
+ * "invalid x-api-key" body must never be reported as a usage limit. "model"
+ * comes last so a usage limit or an auth failure that happens to name a model
+ * keeps its more useful classification.
  */
 const PATTERNS: readonly Pattern[] = [
   {
@@ -30,6 +32,13 @@ const PATTERNS: readonly Pattern[] = [
   {
     kind: "overloaded",
     re: /\b529\b|overloaded|service unavailable|temporarily unavailable/i,
+  },
+  {
+    kind: "model",
+    // `SDKAssistantMessageError` reports `model_not_found` for a model that
+    // does not exist or is not available to the account (0.3.296+); older
+    // producers said `invalid_request`, so the prose forms are matched too.
+    re: /\bmodel[_ -]?not[_ -]?found\b|unknown model|invalid model|unrecognized model|model[^\n]{0,80}(not[ _-]?found|not available|unavailable|unsupported|not supported|does not exist|doesn'?t exist|not allowed|no access)|\b(no|without|not|don'?t|do not|does not|cannot|can'?t)\b[^\n]{0,30}\baccess to\b[^\n]{0,20}\bmodel\b|(account|organization|plan|subscription)[^\n]{0,60}\bmodel\b[^\n]{0,40}(not (available|supported|included|enabled)|unavailable)|not available (to|for) (your|this) (account|organization|plan)/i,
   },
 ];
 
@@ -95,6 +104,12 @@ export function failureMessage(
       return (
         ":hourglass_flowing_sand: Claude is overloaded right now, so the request " +
         `didn't run. Try again in a moment.${suffix}`
+      );
+    case "model":
+      return (
+        ":gear: That model isn't available to the Claude credential this run used, " +
+        `so the request didn't run. Pick another one with \`/claude-model\` ` +
+        `(or start a message with \`--model <name>\`).${suffix}`
       );
     default:
       return `:warning: Something went wrong talking to Claude. ${detail}`;

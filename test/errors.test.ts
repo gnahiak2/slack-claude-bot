@@ -53,6 +53,38 @@ test("classifier: overloaded", () => {
   }
 });
 
+test("classifier: model unavailable", () => {
+  const samples = [
+    // SDKAssistantMessageError from 0.3.296 on.
+    "model_not_found",
+    "API Error: 404 {\"type\":\"not_found_error\",\"message\":\"model: claude-opus-9\"} model_not_found",
+    "The model `claude-opus-9` was not found",
+    "unknown model: claude-nope",
+    "Invalid model: claude-nope",
+    "claude-fable-5-2 is not available for your account",
+    "model claude-haiku-9 is not available to this organization",
+    "you do not have access to the model claude-opus-9",
+    "This model is not available to your plan",
+  ];
+
+  for (const sample of samples) {
+    assert.equal(classifyError(sample), "model", sample);
+  }
+});
+
+test("classifier: model patterns do not swallow unrelated errors", () => {
+  // A generic invalid request must not be reported as a model problem.
+  assert.equal(classifyError("invalid_request"), "none");
+  // Usage limits win over any model mention (they are matched first).
+  assert.equal(
+    classifyError("You've hit your limit for claude-opus-5-5 · resets 3pm"),
+    "rate_limit",
+  );
+  assert.equal(classifyError("401 Unauthorized for model claude-opus-5-5"), "auth");
+  // Ordinary prose about models is not an error.
+  assert.equal(classifyError("Here is how you pick a model in the SDK…"), "none");
+});
+
 test("classifier: ordinary errors and empty text are not auth/limit errors", () => {
   assert.equal(classifyError(""), "none");
   assert.equal(classifyError("   "), "none");
@@ -99,9 +131,19 @@ test("failureMessage: usage limit and overloaded are friendly", () => {
   assert.match(other, /boom/);
 });
 
+test("failureMessage: a model failure points at /claude-model", () => {
+  const body = failureMessage("model", "model_not_found", "an OAuth token");
+  assert.match(body, /\/claude-model/);
+  assert.match(body, /--model/);
+  assert.doesNotMatch(body, /Something went wrong/);
+  // The detail is still available for debugging.
+  assert.match(body, /model_not_found/);
+});
+
 test("needsRelogin only for auth", () => {
   assert.equal(needsRelogin("auth"), true);
   assert.equal(needsRelogin("rate_limit"), false);
   assert.equal(needsRelogin("overloaded"), false);
+  assert.equal(needsRelogin("model"), false);
   assert.equal(needsRelogin("none"), false);
 });
