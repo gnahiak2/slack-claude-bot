@@ -24,7 +24,7 @@ import {
   describeAllowedCredentialTypes,
   describeCredentialKind,
 } from "./credentials.js";
-import { modelSelectElement, type ModelPolicy } from "./models.js";
+import { modelDisplayName, modelSelectElement, type ModelPolicy } from "./models.js";
 import { redact } from "./redact.js";
 import { isSafeSlackId } from "./store.js";
 
@@ -284,14 +284,14 @@ function accountBlocks(state: HomeState): types.KnownBlock[] {
 
 function modelBlocks(state: HomeState): types.KnownBlock[] {
   const { current, usingDefault, policy } = state.model;
+  // The picker and this line both show `Opus 5.5`; the stored value stays the id.
+  const shown = modelDisplayName(redact(current).replace(/[`<>*|]/g, ""));
   return [
     {
       type: "section",
       text: {
         type: "mrkdwn",
-        text:
-          `*Model*\n\`${redact(current).replace(/[`<>*|]/g, "")}\`` +
-          (usingDefault ? " (default)" : ""),
+        text: `*Model*\n${shown}` + (usingDefault ? " (default)" : ""),
       },
     },
     {

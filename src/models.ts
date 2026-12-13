@@ -43,6 +43,78 @@ export const MODEL_DEFAULT_KEYWORD = "default";
  */
 const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
 
+/** A trailing dated model suffix (`…-20251001`), never part of the name. */
+const MODEL_DATE_SUFFIX = /^\d{8}$/;
+
+/** A trailing variant suffix (`[1m]`, `[200k]`), shown as `(1M)` / `(200K)`. */
+const MODEL_VARIANT_SUFFIX = /\[([A-Za-z0-9]{1,8})\]$/;
+
+/**
+ * How a model is shown to people: `claude-opus-5-5` -> `Opus 5.5`,
+ * `claude-haiku-4-5-20251001` -> `Haiku 4.5`, `claude-opus-5-5[1m]` ->
+ * `Opus 5.5 (1M)`.
+ *
+ * Anything that does not look like `claude-<family>-<version...>` is returned
+ * unchanged: this is display sugar, never a validator, so it cannot throw.
+ */
+export function modelDisplayName(id: string): string {
+  const value = typeof id === "string" ? id.trim() : "";
+  if (value.length === 0 || !/^claude-/i.test(value)) return id;
+
+  let rest = value.slice("claude-".length);
+
+  let suffix = "";
+  const variant = MODEL_VARIANT_SUFFIX.exec(rest);
+  if (variant !== null) {
+    suffix = ` (${(variant[1] ?? "").toUpperCase()})`;
+    rest = rest.slice(0, variant.index);
+  }
+
+  const parts = rest.split("-").filter((part) => part.length > 0);
+  // `claude-20251001` and friends: nothing to name.
+  if (parts.length === 0) return id;
+  if (parts.length > 1 && MODEL_DATE_SUFFIX.test(parts[parts.length - 1] ?? "")) {
+    parts.pop();
+  }
+
+  const family = parts[0] ?? "";
+  const versions = parts.slice(1);
+  if (!/^[A-Za-z]+$/.test(family)) return id;
+  if (!versions.every((part) => /^\d+$/.test(part))) return id;
+
+  const name = family.charAt(0).toUpperCase() + family.slice(1).toLowerCase();
+  const version = versions.length > 0 ? ` ${versions.join(".")}` : "";
+  return `${name}${version}${suffix}`;
+}
+
+/** The short name (`opus`) a model is also known by, or null. */
+export function modelAliasFor(id: string): string | null {
+  const wanted = id.trim().toLowerCase();
+  for (const [alias, model] of Object.entries(MODEL_ALIASES)) {
+    if (model.toLowerCase() === wanted) return alias;
+  }
+  return null;
+}
+
+/**
+ * A display-style model name (`Opus 5.5`, `opus 5.5`, `haiku-5.5`,
+ * `haiku5.5`) as a full id, or null. The family is lowercased and the version
+ * parts are joined with `-`, so `Opus 5.5` and `claude-opus-5-5` agree.
+ */
+function displayModelId(input: string): string | null {
+  // A trailing variant marker carries no id information here; drop it.
+  const trimmed = input.replace(/\s*\[[A-Za-z0-9]{1,8}\]\s*$/, "").trim();
+  const match = /^([A-Za-z]+)(?:[\s-]+)?(\d+(?:[.\-]\d+)*)$/.exec(trimmed);
+  if (match === null) return null;
+
+  const family = (match[1] ?? "").toLowerCase();
+  const version = (match[2] ?? "").replace(/[.\s]+/g, "-");
+  if (family.length === 0 || version.length === 0 || family === "claude") return null;
+
+  const id = `claude-${family}-${version}`;
+  return MODEL_ID_PATTERN.test(id) ? id : null;
+}
+
 /** Block Kit ids for the `/claude-model` picker. */
 export const MODEL_SELECT_ACTION_ID = "claude_model_select";
 export const MODEL_SELECT_BLOCK_ID = "claude_model_block";
@@ -60,8 +132,9 @@ export function isDefaultKeyword(value: string): boolean {
 }
 
 /**
- * Resolve an alias to its full id, trim, and return null when the input cannot
- * be a model id at all. Does NOT check the allow list: that is `validateModel`.
+ * Resolve an alias, a full id or a display-style name (`Opus 5.5`) to a full
+ * id, trim, and return null when the input cannot be a model id at all. Does
+ * NOT check the allow list: that is `validateModel`.
  */
 export function normalizeModel(raw: string): string | null {
   const trimmed = raw.trim();
@@ -70,6 +143,15 @@ export function normalizeModel(raw: string): string | null {
 
   const alias = MODEL_ALIASES[trimmed.toLowerCase()];
   if (alias !== undefined) return alias;
+
+  // A full id is taken as-is: never re-read `claude-…` as a display name.
+  if (/^claude-/i.test(trimmed)) {
+    return MODEL_ID_PATTERN.test(trimmed) ? trimmed : null;
+  }
+
+  // Display-style names users can copy from a footer: `Opus 5.5`, `haiku-5.5`.
+  const display = displayModelId(trimmed);
+  if (display !== null) return display;
 
   return MODEL_ID_PATTERN.test(trimmed) ? trimmed : null;
 }
@@ -151,9 +233,15 @@ export function buildModelPolicy(args: {
   return { allowed, defaultModel };
 }
 
-/** `opus`, `claude-opus-5-5`, ... for a message body. */
+/** `Opus 5.5 (\`opus\`), …` for a message body. */
 export function describeAllowedModels(policy: ModelPolicy): string {
-  return policy.allowed.map((model) => `\`${model}\``).join(", ");
+  return policy.allowed
+    .map((model) => {
+      // The alias is the shortest thing a user can type; without one, the id is.
+      const typed = modelAliasFor(model) ?? model;
+      return `${modelDisplayName(model)} (\`${typed}\`)`;
+    })
+    .join(", ");
 }
 
 /**
@@ -193,15 +281,16 @@ export function modelCurrentText(args: {
 }): string {
   const suffix = args.usingDefault ? " (default)" : "";
   const allowed = describeAllowedModels(args.policy);
-  return `Your model is \`${args.current}\`${suffix}. Allowed: ${allowed}.`;
+  return `Your model is \`${modelDisplayName(args.current)}\`${suffix}. Allowed: ${allowed}.`;
 }
 
 /** Text confirming a choice, used by `/claude-model` and the picker. */
 export function modelSavedText(model: string, policy: ModelPolicy): string {
+  const shown = modelDisplayName(model);
   if (model === policy.defaultModel) {
-    return `:white_check_mark: Saved. You're on the default model, \`${model}\`.`;
+    return `:white_check_mark: Saved. You're on the default model, \`${shown}\`.`;
   }
-  return `:white_check_mark: Saved. Your messages now run on \`${model}\`.`;
+  return `:white_check_mark: Saved. Your messages now run on \`${shown}\`.`;
 }
 
 /**
@@ -215,7 +304,7 @@ export function modelSetText(model: string, policy: ModelPolicy): string {
 /** Confirmation for `default` (reset), with the same per-message hint. */
 export function modelResetText(policy: ModelPolicy): string {
   return (
-    `:rewind: Back on the default model, \`${policy.defaultModel}\`. ` +
+    `:rewind: Back on the default model, \`${modelDisplayName(policy.defaultModel)}\`. ` +
     "Use `--model <name>` for a single message."
   );
 }
@@ -233,19 +322,77 @@ export interface ModelFlag {
  * Match `--model <value>` at the *start* of a message (after the bot mention
  * was stripped). `--model=sonnet` is accepted too, as are extra spaces.
  */
-const MODEL_FLAG_PATTERN = /^\s*--model(?:=|\s+|$)(\S*)\s*/;
+const MODEL_FLAG_PREFIX = /^\s*--model(?:=|\s+|$)/;
 
-export function extractModelFlag(text: string): ModelFlag {
-  const match = MODEL_FLAG_PATTERN.exec(text);
-  if (match === null) {
+/** A version continuation: `5`, `5.5`, `4.5-1`. */
+const MODEL_FLAG_VERSION = /^[.\-]?\d+(?:[.\-]\d+)*$/;
+
+/** Options for `extractModelFlag`. */
+export interface ModelFlagOptions {
+  /**
+   * The full ids that are allowed. Supplying them lets a display-style value
+   * (`--model Opus 5.5`) take more than one token, and only when the joined
+   * value is a model that exists.
+   */
+  allowed?: readonly string[];
+}
+
+function isAllowedInput(value: string, allowed: readonly string[]): boolean {
+  const normalized = normalizeModel(value);
+  return normalized !== null && matchAllowedModel(normalized, allowed) !== null;
+}
+
+export function extractModelFlag(
+  text: string,
+  options: ModelFlagOptions = {},
+): ModelFlag {
+  const prefix = MODEL_FLAG_PREFIX.exec(text);
+  if (prefix === null) {
     return { text: text.trim(), value: null, missingValue: false };
   }
 
-  const value = match[1] ?? "";
+  const rest = text.slice(prefix[0].length);
+  const tokens: Array<{ value: string; end: number }> = [];
+  const token = /\S+/g;
+  for (let match = token.exec(rest); match !== null; match = token.exec(rest)) {
+    tokens.push({ value: match[0], end: match.index + match[0].length });
+  }
+
+  const first = tokens[0];
+  if (first === undefined) {
+    return { text: "", value: null, missingValue: true };
+  }
+
+  // `--model Opus 5.5` is one model in two tokens. Only version-shaped tokens
+  // can extend the value, so `--model opus fix the bug` is untouched.
+  const candidates: Array<{ value: string; end: number }> = [first];
+  if (options.allowed !== undefined) {
+    for (let index = 1; index < tokens.length && candidates.length < 3; index += 1) {
+      const next = tokens[index];
+      const previous = candidates[candidates.length - 1];
+      if (next === undefined || previous === undefined) break;
+      if (!MODEL_FLAG_VERSION.test(next.value)) break;
+      candidates.push({ value: `${previous.value} ${next.value}`, end: next.end });
+    }
+  }
+
+  // The longest value that is an allowed model wins; otherwise the first token
+  // is the value and any number after it belongs to the prompt.
+  let chosen = first;
+  if (options.allowed !== undefined) {
+    for (let index = candidates.length - 1; index >= 0; index -= 1) {
+      const candidate = candidates[index];
+      if (candidate !== undefined && isAllowedInput(candidate.value, options.allowed)) {
+        chosen = candidate;
+        break;
+      }
+    }
+  }
+
   return {
-    text: text.slice(match[0].length).trim(),
-    value: value.length > 0 ? value : null,
-    missingValue: value.length === 0,
+    text: rest.slice(chosen.end).trim(),
+    value: chosen.value.length > 0 ? chosen.value : null,
+    missingValue: chosen.value.length === 0,
   };
 }
 
@@ -297,7 +444,8 @@ export function resolveModel(args: {
 /** Options for a model picker, one per allowed model. */
 export function modelSelectOptions(policy: ModelPolicy): types.PlainTextOption[] {
   return policy.allowed.map((model) => ({
-    text: { type: "plain_text", text: model },
+    // Shown as `Opus 5.5`; the value stays the raw id Slack hands back.
+    text: { type: "plain_text", text: modelDisplayName(model) },
     value: model,
   }));
 }
@@ -342,7 +490,7 @@ export function modelPickerBlocks(
       text: {
         type: "mrkdwn",
         text:
-          `*Model:* \`${current}\`` +
+          `*Model:* \`${modelDisplayName(current)}\`` +
           (current === policy.defaultModel ? " (the server default)" : ""),
       },
     },

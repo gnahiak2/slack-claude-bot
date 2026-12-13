@@ -10,17 +10,54 @@ import {
   extractModelFlag,
   isDefaultKeyword,
   modelCurrentText,
+  modelDisplayName,
   modelPickerBlocks,
   modelRejectionMessage,
   modelResetText,
   modelSavedText,
+  modelSelectOptions,
   modelSetText,
   normalizeModel,
   parseAllowedModels,
   resolveModel,
 } from "../src/models.ts";
+import { parseBangCommand } from "../src/commands.ts";
 
 const policy = buildModelPolicy({});
+
+test("display names: an id is shown as family plus dotted version", () => {
+  assert.equal(modelDisplayName("claude-opus-5-5"), "Opus 5.5");
+  assert.equal(modelDisplayName("claude-sonnet-5-5"), "Sonnet 5.5");
+  assert.equal(modelDisplayName("claude-haiku-5-5"), "Haiku 5.5");
+  assert.equal(modelDisplayName("claude-fable-5-2"), "Fable 5.2");
+  assert.equal(modelDisplayName("claude-opus-4-8"), "Opus 4.8");
+  assert.equal(modelDisplayName("claude-opus-5"), "Opus 5");
+  assert.equal(modelDisplayName("claude-sonnet-4-6"), "Sonnet 4.6");
+
+  // A dated snapshot loses the date, which is an id detail, not a name.
+  assert.equal(modelDisplayName("claude-haiku-4-5-20251001"), "Haiku 4.5");
+  assert.equal(modelDisplayName("claude-sonnet-5-5-20260101"), "Sonnet 5.5");
+
+  // A variant suffix becomes a readable marker.
+  assert.equal(modelDisplayName("claude-opus-5-5[1m]"), "Opus 5.5 (1M)");
+  assert.equal(modelDisplayName("claude-sonnet-4-5[1m]"), "Sonnet 4.5 (1M)");
+});
+
+test("display names: anything unrecognised is returned unchanged, never thrown", () => {
+  for (const weird of [
+    "",
+    "   ",
+    "claude-",
+    "claude-5-5", // family is not a word
+    "claude-3-5-sonnet-20241022",
+    "claude-opus-beta",
+    "gpt-4",
+    "Opus 5.5",
+    "../etc/passwd",
+  ]) {
+    assert.equal(modelDisplayName(weird), weird, JSON.stringify(weird));
+  }
+});
 
 test("aliases resolve to full ids", () => {
   assert.equal(normalizeModel("opus"), "claude-opus-5-5");
@@ -181,12 +218,12 @@ test("unknown or disallowed models are refused with the allowed list", () => {
     const result = resolveModel({ flag: bad, policy: narrow });
     assert.equal(result.ok, false, bad);
     if (result.ok) continue;
-    assert.match(result.message, /claude-sonnet-5-5/);
-    assert.match(result.message, /claude-haiku-5-5/);
+    assert.match(result.message, /Sonnet 5\.5/);
+    assert.match(result.message, /Haiku 5\.5/);
     // Only the allowed list is authoritative; the rejected input is echoed
     // back so the user can see what was ignored.
     const allowedPart = result.message.slice(result.message.indexOf("Allowed:"));
-    assert.doesNotMatch(allowedPart, /claude-opus-5-5/);
+    assert.doesNotMatch(allowedPart, /Opus 5\.5/);
     assert.match(result.message, /--model/);
   }
 
@@ -206,11 +243,21 @@ test("unknown or disallowed models are refused with the allowed list", () => {
 });
 
 test("model messages: rejection lists allowed models, footer is short", () => {
-  assert.match(describeAllowedModels(policy), /`claude-opus-5-5`, `claude-sonnet-5-5`/);
+  assert.equal(
+    describeAllowedModels(policy),
+    "Opus 5.5 (`opus`), Sonnet 5.5 (`sonnet`), Haiku 5.5 (`haiku`), Fable 5.2 (`fable`)",
+  );
+
+  // A model without an alias shows the id, which is what a user would type.
+  const noAlias = buildModelPolicy({
+    allowedModels: "claude-opus-4-8",
+    defaultModel: "claude-opus-4-8",
+  });
+  assert.equal(describeAllowedModels(noAlias), "Opus 4.8 (`claude-opus-4-8`)");
 
   const flag = modelRejectionMessage("bogus", policy, "flag");
   assert.match(flag, /bogus/);
-  assert.match(flag, /claude-fable-5-2/);
+  assert.match(flag, /Fable 5\.2 \(`fable`\)/);
   assert.doesNotMatch(flag, /\/claude-model default/);
 
   const command = modelRejectionMessage("", policy, "command");
@@ -220,20 +267,20 @@ test("model messages: rejection lists allowed models, footer is short", () => {
   const missing = modelRejectionMessage("", policy, "flag");
   assert.match(missing, /no value/);
 
-  assert.match(modelSavedText("claude-haiku-5-5", policy), /claude-haiku-5-5/);
+  assert.match(modelSavedText("claude-haiku-5-5", policy), /Haiku 5\.5/);
 
   // `!model` shares the picker/confirmation texts and points at `--model` for a
   // one-off, while still naming the reset command for that surface.
   assert.match(
     modelCurrentText({ current: "claude-haiku-5-5", usingDefault: false, policy }),
-    /Your model is `claude-haiku-5-5`\./,
+    /Your model is `Haiku 5\.5`\./,
   );
   assert.match(
     modelCurrentText({ current: DEFAULT_MODEL, usingDefault: true, policy }),
     /\(default\)/,
   );
   assert.match(modelSetText("claude-haiku-5-5", policy), /--model/);
-  assert.match(modelResetText(policy), /`claude-opus-5-5`/);
+  assert.match(modelResetText(policy), /`Opus 5\.5`/);
   assert.match(modelResetText(policy), /--model/);
 
   const bang = modelRejectionMessage("bogus", policy, "bang");
@@ -260,11 +307,21 @@ test("the picker preselects the current model and offers only allowed ones", () 
   assert.ok(select);
   assert.equal(select.type, "static_select");
 
-  const options = select.options as Array<{ value: string }>;
+  const options = select.options as Array<{
+    value: string;
+    text: { type: string; text: string };
+  }>;
   assert.deepEqual(
     options.map((option) => option.value),
     [...policy.allowed],
   );
+
+  // Options show the pretty name; only the value is the raw id.
+  assert.deepEqual(
+    options.map((option) => option.text.text),
+    ["Opus 5.5", "Sonnet 5.5", "Haiku 5.5", "Fable 5.2"],
+  );
+  assert.equal(options[0]?.text.type, "plain_text");
 
   const initial = select.initial_option as { value: string };
   assert.equal(initial.value, "claude-haiku-5-5");
@@ -277,4 +334,128 @@ test("the picker preselects the current model and offers only allowed ones", () 
   const staleActions = stale.find((block) => block.type === "actions");
   const staleSelect = (staleActions?.elements as Array<Record<string, unknown>>)[0];
   assert.equal(staleSelect.initial_option, undefined);
+});
+
+test("display-style input resolves to full ids for !model, /claude-model and --model", () => {
+  // `normalizeModel` accepts what a footer shows, in any casing.
+  assert.equal(normalizeModel("Opus 5.5"), "claude-opus-5-5");
+  assert.equal(normalizeModel("opus 5.5"), "claude-opus-5-5");
+  assert.equal(normalizeModel("Sonnet 5.5"), "claude-sonnet-5-5");
+  assert.equal(normalizeModel("sonnet 5.5"), "claude-sonnet-5-5");
+  assert.equal(normalizeModel("haiku-5.5"), "claude-haiku-5-5");
+  assert.equal(normalizeModel("haiku5.5"), "claude-haiku-5-5");
+  assert.equal(normalizeModel("Opus 4.8"), "claude-opus-4-8");
+  assert.equal(normalizeModel("opus 5"), "claude-opus-5");
+  assert.equal(normalizeModel("Sonnet 4.6"), "claude-sonnet-4-6");
+
+  // A display name only saves when the id behind it is allowed.
+  assert.deepEqual(resolveModel({ flag: "Opus 5.5", policy }), {
+    ok: true,
+    model: "claude-opus-5-5",
+    source: "flag",
+  });
+  const narrower = buildModelPolicy({
+    allowedModels: "haiku",
+    defaultModel: "haiku",
+  });
+  assert.equal(resolveModel({ flag: "Sonnet 5.5", policy: narrower }).ok, false);
+
+  // `!model` takes the whole rest of the message as the argument; the same
+  // display style then goes through `resolveModel`.
+  const bang = parseBangCommand("!model Opus 5.5");
+  assert.deepEqual(bang, { kind: "model", argument: "Opus 5.5" });
+  if (bang?.kind === "model") {
+    assert.deepEqual(resolveModel({ flag: bang.argument, policy }), {
+      ok: true,
+      model: "claude-opus-5-5",
+      source: "flag",
+    });
+  }
+
+  // `/claude-model sonnet 5.5` hands `body.text` to `resolveModel` unchanged.
+  assert.deepEqual(resolveModel({ flag: "sonnet 5.5", policy }), {
+    ok: true,
+    model: "claude-sonnet-5-5",
+    source: "flag",
+  });
+});
+
+test("--model takes one token, or a version continuation that is a model", () => {
+  const allowed = [...DEFAULT_ALLOWED_MODELS];
+
+  // The documented two-token case: `Opus 5.5 fix the bug`.
+  assert.deepEqual(extractModelFlag("--model opus 5.5 fix the bug", { allowed }), {
+    text: "fix the bug",
+    value: "opus 5.5",
+    missingValue: false,
+  });
+  assert.equal(
+    extractModelFlag("--model Opus 5.5 fix the bug", { allowed }).value,
+    "Opus 5.5",
+  );
+  assert.equal(
+    extractModelFlag("--model sonnet 5.5 fix the bug", { allowed }).value,
+    "sonnet 5.5",
+  );
+
+  // Single-token display forms still work, so quoting is never needed.
+  assert.deepEqual(extractModelFlag("--model haiku-5.5 summarise this", { allowed }), {
+    text: "summarise this",
+    value: "haiku-5.5",
+    missingValue: false,
+  });
+  assert.equal(
+    extractModelFlag("--model haiku5.5 summarise this", { allowed }).value,
+    "haiku5.5",
+  );
+  assert.equal(extractModelFlag("--model=opus 5.5 fix the bug", { allowed }).value, "opus 5.5");
+
+  // A prompt that starts with a number after an alias: `claude-opus-5` is not
+  // in the allow list, so the `5` belongs to the prompt. If it is allowed, the
+  // version wins instead. This is the documented ambiguity.
+  assert.deepEqual(extractModelFlag("--model opus 5 bugs to fix", { allowed }), {
+    text: "5 bugs to fix",
+    value: "opus",
+    missingValue: false,
+  });
+  assert.deepEqual(
+    extractModelFlag("--model opus 5 bugs to fix", {
+      allowed: ["claude-opus-5", "claude-opus-5-5"],
+    }),
+    { text: "bugs to fix", value: "opus 5", missingValue: false },
+  );
+
+  // A number that does not complete a model stays in the prompt.
+  assert.deepEqual(extractModelFlag("--model opus 9 fix things", { allowed }), {
+    text: "9 fix things",
+    value: "opus",
+    missingValue: false,
+  });
+
+  // Ordinary prompts are untouched.
+  assert.deepEqual(extractModelFlag("--model opus fix the bug", { allowed }), {
+    text: "fix the bug",
+    value: "opus",
+    missingValue: false,
+  });
+
+  // Without an allow list the parser stays a pure one-token flag.
+  assert.deepEqual(extractModelFlag("--model opus 5.5 hi"), {
+    text: "5.5 hi",
+    value: "opus",
+    missingValue: false,
+  });
+});
+
+test("picker options come from the policy with display text and raw values", () => {
+  const options = modelSelectOptions(policy);
+  assert.deepEqual(
+    options.map((option) => ({ text: option.text.text, value: option.value })),
+    [
+      { text: "Opus 5.5", value: "claude-opus-5-5" },
+      { text: "Sonnet 5.5", value: "claude-sonnet-5-5" },
+      { text: "Haiku 5.5", value: "claude-haiku-5-5" },
+      { text: "Fable 5.2", value: "claude-fable-5-2" },
+    ],
+  );
 });

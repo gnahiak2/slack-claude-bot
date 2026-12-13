@@ -43,6 +43,7 @@ import {
   extractModelFlag,
   isDefaultKeyword,
   modelCurrentText,
+  modelDisplayName,
   modelPickerBlocks,
   modelRejectionMessage,
   modelResetText,
@@ -448,9 +449,10 @@ async function main(): Promise<void> {
       return;
     }
 
-    // A leading `--model <alias|id>` overrides the saved preference for this
-    // run only. It is stripped here, so the prompt never sees it.
-    const modelFlag = extractModelFlag(text);
+    // A leading `--model <alias|id|display name>` overrides the saved
+    // preference for this run only. It is stripped here, so the prompt never
+    // sees it.
+    const modelFlag = extractModelFlag(text, { allowed: modelPolicy.allowed });
     const hasModelFlag = modelFlag.missingValue || modelFlag.value !== null;
 
     const resolution = modelFlag.missingValue
@@ -477,7 +479,7 @@ async function main(): Promise<void> {
         client,
         channel,
         threadTs,
-        `:gear: This run is set to \`${model}\`, but there's no message. Ask me something and I'll use it.`,
+        `:gear: This run is set to \`${modelDisplayName(model)}\`, but there's no message. Ask me something and I'll use it.`,
       );
       return;
     }

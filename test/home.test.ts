@@ -63,6 +63,15 @@ function accountButtonTexts(blocks: unknown[]): string[] {
     .map((button) => button.text ?? "");
 }
 
+/** The Model section's own text: option values elsewhere still hold raw ids. */
+function modelSectionText(blocks: unknown[]): string {
+  const section = (blocks as Array<Record<string, unknown>>).find((block) => {
+    const text = (block.text as { text?: string } | undefined)?.text ?? "";
+    return block.type === "section" && text.startsWith("*Model*");
+  });
+  return (section?.text as { text?: string } | undefined)?.text ?? "";
+}
+
 // ---------------------------------------------------------------------------
 // Masking
 // ---------------------------------------------------------------------------
@@ -197,14 +206,15 @@ test("home: a disallowed credential type says which types are accepted", () => {
 // Model, sessions, help
 // ---------------------------------------------------------------------------
 
-test("home: the model section marks the default and uses its own action id", () => {
+test("home: the model section shows the display name and marks the default", () => {
   const blocks = homeView(state({ state: "not_connected" })) as Array<
     Record<string, unknown>
   >;
   const text = json(blocks);
 
-  assert.ok(text.includes(`\`${POLICY.defaultModel}\``));
-  assert.ok(text.includes("(default)"));
+  // `Opus 5.5 (default)`, not the raw id.
+  assert.equal(modelSectionText(blocks), "*Model*\nOpus 5.5 (default)");
+  assert.equal(modelSectionText(blocks).includes(POLICY.defaultModel), false);
 
   const select = blocks
     .flatMap((block) => (block.elements ?? []) as Array<Record<string, unknown>>)
@@ -212,19 +222,23 @@ test("home: the model section marks the default and uses its own action id", () 
   assert.ok(select);
   assert.equal(select.action_id, HOME_MODEL_SELECT_ACTION_ID);
 
-  const options = select.options as Array<{ value: string }>;
+  const options = select.options as Array<{
+    value: string;
+    text: { text: string };
+  }>;
   assert.deepEqual(options.map((option) => option.value), [...POLICY.allowed]);
+  // Option text is the pretty name; the value stays the raw id.
+  assert.equal(options[0]?.text.text, "Opus 5.5");
+  assert.equal(options[0]?.value, "claude-opus-5-5");
 
-  const chosen = json(
-    homeView(
-      state(
-        { state: "not_connected" },
-        { model: { current: "claude-haiku-5-5", usingDefault: false, policy: POLICY } },
-      ),
+  const chosenBlocks = homeView(
+    state(
+      { state: "not_connected" },
+      { model: { current: "claude-haiku-5-5", usingDefault: false, policy: POLICY } },
     ),
   );
-  assert.ok(chosen.includes("claude-haiku-5-5"));
-  assert.equal(chosen.includes("(default)"), false);
+  assert.equal(modelSectionText(chosenBlocks), "*Model*\nHaiku 5.5");
+  assert.equal(modelSectionText(chosenBlocks).includes("claude-haiku-5-5"), false);
 });
 
 test("home: the sessions section counts threads and offers a confirmed reset", () => {

@@ -17,6 +17,7 @@ import path from "node:path";
 import type { types } from "@slack/bolt";
 
 import type { AgentEvent } from "./events.js";
+import { modelDisplayName } from "./models.js";
 import { redact } from "./redact.js";
 
 /** Status of one action line. */
@@ -621,10 +622,10 @@ export function activityFallbackText(
 
 /**
  * The context line closing a finished answer:
- * `_done in 1m 3s · claude-opus-5-5_`.
+ * `_done in 1m 3s · Opus 5.5_`.
  */
 export function doneFooter(elapsedMs: number, model: string): string {
-  const clean = cleanDynamic(redact(model));
+  const clean = cleanDynamic(redact(modelDisplayName(model)));
   const shown = truncate(clean, 40) || "unknown";
   return `_done in ${formatDuration(elapsedMs)} · ${shown}_`;
 }

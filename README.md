@@ -18,9 +18,9 @@ from files, never from the environment.
   Claude credential, see which model you are on, and reset your thread sessions,
   without typing a slash command.
 - Each user picks their own model with `/claude-model` (or `!model` in a DM or
-  thread), or for one message only with a leading `--model <alias|id>`. The
+  thread), or for one message only with a leading `--model <alias|id|name>`. The
   model used is shown in the footer of every answer
-  (`_done in 1m 3s · claude-opus-5-5_`).
+  (`_done in 1m 3s · Opus 5.5_`).
 - Threads keep a Claude session (`resume`), so follow-ups have context. Sessions
   are per Slack user: a second user's first message in the same thread gets a
   compact transcript instead of someone else's session.
@@ -146,7 +146,7 @@ Then DM the bot, mention it in a channel, or attach a file.
 | `/claude-login` | Opens a modal to store/replace your Claude credential. |
 | `/claude-logout` | Deletes your stored credential. |
 | `/claude-reset` | Forgets every thread session you own (next message starts fresh). |
-| `/claude-model` | Shows a picker for your model, or sets it: `/claude-model sonnet`. |
+| `/claude-model` | Shows a picker for your model, or sets it: `/claude-model sonnet` or `/claude-model Opus 5.5`. |
 
 Text commands work wherever the bot can read your message — a DM, a channel or
 group thread the bot is in, or alongside an `@Claude` mention:
@@ -177,9 +177,9 @@ views are published per `user_id`, so nobody sees anyone else's):
   decrypted shows *Unavailable* with the same two buttons, and a credential
   type that `ALLOWED_CREDENTIAL_TYPES` no longer allows says so and offers
   **Replace token**.
-- **Model** — the model your messages use (`(default)` when you never picked
-  one) and a dropdown of the allowed models. Picking one saves it, exactly like
-  `/claude-model` or `!model`.
+- **Model** — the model your messages use (`Opus 5.5`, plus `(default)` when you
+  never picked one) and a dropdown of the allowed models. Picking one saves it,
+  exactly like `/claude-model` or `!model`.
 - **Sessions** — how many thread sessions you own, and **Reset all sessions**
   (confirmed), exactly like `/claude-reset`.
 - **Help** — the slash commands, `!model` and `!stop`.
@@ -238,7 +238,7 @@ lazily, on the first real tool call, and edited in place:
   `STREAM_RESPONSES=false` turns streaming off; the final text is the same
   either way (same mrkdwn conversion, footer and redaction).
 - The answer's last message ends with a footer such as
-  `_done in 1m 3s · claude-opus-5-5_`. Answers are split at ~3900 characters
+  `_done in 1m 3s · Opus 5.5_`. Answers are split at ~3900 characters
   per message, which is the comfortable limit for a plain `text` message; code
   fences are closed and reopened at a split and an empty code block is never
   emitted.
@@ -272,6 +272,7 @@ saves it. With an argument it sets it directly:
 ```
 /claude-model              # picker
 /claude-model sonnet       # alias
+/claude-model Opus 5.5     # display name
 /claude-model claude-haiku-5-5
 /claude-model default      # back to CLAUDE_MODEL
 ```
@@ -284,6 +285,7 @@ credential:
 ```
 !model                     # picker
 !model sonnet              # alias
+!model Sonnet 5.5          # display name
 !model claude-haiku-5-5
 !model default             # back to CLAUDE_MODEL
 ```
@@ -294,34 +296,44 @@ per-thread setting. A picker selection and a direct argument follow the same
 validation, and after either one the Home tab is republished. `!models` (or
 "…!model…" inside a longer message) is an ordinary prompt, never a command.
 
-Aliases: `opus` → `claude-opus-5-5`, `sonnet` → `claude-sonnet-5-5`,
-`haiku` → `claude-haiku-5-5`, `fable` → `claude-fable-5-2`. Full ids work
-anywhere an alias does, and case does not matter.
+Aliases: `opus` → `claude-opus-5-5` (`Opus 5.5`), `sonnet` →
+`claude-sonnet-5-5` (`Sonnet 5.5`), `haiku` → `claude-haiku-5-5`
+(`Haiku 5.5`), `fable` → `claude-fable-5-2` (`Fable 5.2`). Full ids and the
+display names shown in the footer, the picker and the Home tab work anywhere an
+alias does (`Opus 5.5`, `haiku-5.5`, `haiku5.5`), and case does not matter.
 
 For a single message, start it with `--model` (after the mention, if you are in
 a channel):
 
 ```
 @Claude --model haiku summarise this thread
+@Claude --model Opus 5.5 fix the failing test
 ```
+
+The flag takes one token, plus a version continuation when `--model Opus 5.5`
+is two tokens: the model is the longest value that is in the allow list.
+`--model opus 5 bugs to fix` therefore uses `opus` (and the prompt is
+`5 bugs to fix`) unless `claude-opus-5` itself is allowed.
 
 The flag is stripped before Claude sees the message and is never saved. The
 model that ran is shown in the footer of the last message of the reply, together
-with how long the run took: `_done in 1m 3s · claude-haiku-5-5_`.
+with how long the run took: `_done in 1m 3s · Haiku 5.5_`.
 
 Resolution order, highest first:
 
 1. a `--model` prefix on the message,
 2. your saved `/claude-model` choice (`data/prefs.json`),
-3. `CLAUDE_MODEL` (the server default, `claude-opus-5-5` out of the box).
+3. `CLAUDE_MODEL` (the server default, `claude-opus-5-5` — shown as `Opus 5.5`
+   — out of the box).
 
 **Allow list.** `ALLOWED_MODELS` (comma-separated ids or aliases) decides what
 `/claude-model`, `!model` and `--model` accept; anything else is refused with a
-message listing the allowed models. `CLAUDE_MODEL` must itself be in that list —
-the bot refuses to start otherwise. A saved preference that is no longer allowed
-(you changed `ALLOWED_MODELS`) is ignored, so nobody gets stuck on a model that
-was removed. Changing models mid-thread is fine: a resumed session continues on
-the new model.
+message listing the allowed models by display name and alias, e.g.
+``Opus 5.5 (`opus`), Sonnet 5.5 (`sonnet`)``. `CLAUDE_MODEL` must itself be in
+that list — the bot refuses to start otherwise. A saved preference that is no
+longer allowed (you changed `ALLOWED_MODELS`) is ignored, so nobody gets stuck on
+a model that was removed. Changing models mid-thread is fine: a resumed session
+continues on the new model.
 
 If Claude Code refuses a model for that user's account or plan, the reply is
 classified as a model error and suggests `/claude-model` to pick another one.
