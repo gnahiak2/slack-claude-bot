@@ -1,0 +1,27 @@
+{
+  "name": "slack-claude-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Slack bot that talks to Claude via the Claude Agent SDK, with per-user credentials.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts",
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "rotate-keys": "node dist/rotateKeys.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.2.0",
+    "@slack/bolt": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

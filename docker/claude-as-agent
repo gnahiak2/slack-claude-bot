@@ -1,0 +1,61 @@
+#!/bin/sh
+# Run the bundled Claude Code CLI as the Slack user's own unprivileged uid.
+#
+# The bot runs as root inside the container (with only SETUID, SETGID, SETPCAP
+# and CHOWN) purely so it can drop privileges here. It passes the target uid in
+# AGENT_UID (allocated per Slack user in data/uids.json, 20000-59999). Claude
+# then runs as that uid with an empty capability set and no supplementary
+# groups, which means:
+#
+#   - its Bash tool cannot read the bot's memory or /app/data (the encrypted
+#     per-user credentials, readable only by the bot's uid); the Slack tokens
+#     and master keys are not in the environment at all;
+#   - it cannot read another Slack user's workspace, home, TMPDIR or Claude
+#     config dir, because those are owned by *their* uid with mode 0710/0700;
+#   - umask 077 makes everything it creates private by default.
+#
+# `--bounding-set=-all` needs CAP_SETPCAP in the calling process; without it
+# setpriv succeeds but silently leaves the bounding set untouched.
+#
+# This file is installed as /usr/local/bin/claude-as-agent, root-owned 0755.
+set -eu
+
+# Only the bot (uid 0) may choose the target uid. Otherwise any agent could run
+# this wrapper with someone else's AGENT_UID and read their files.
+if [ "$(id -u)" -ne 0 ]; then
+    echo "claude-as-agent: must be started by the bot (uid 0)" >&2
+    exit 126
+fi
+
+# Exactly five digits, 20000-59999: never 0, never a system or service uid,
+# never a leading-zero alias of a valid id.
+U="${AGENT_UID:-}"
+case "$U" in
+    [2-5][0-9][0-9][0-9][0-9]) ;;
+    *)
+        echo "claude-as-agent: AGENT_UID must be an integer in 20000-59999 (got '${U}')" >&2
+        exit 126
+        ;;
+esac
+
+BIN=""
+for candidate in /app/node_modules/@anthropic-ai/claude-agent-sdk-linux-*/claude; do
+    if [ -x "$candidate" ]; then
+        BIN="$candidate"
+        break
+    fi
+done
+
+if [ -z "$BIN" ]; then
+    echo "claude-as-agent: bundled claude binary not found under /app/node_modules/@anthropic-ai" >&2
+    exit 127
+fi
+
+exec setpriv \
+    --reuid="$U" \
+    --regid="$U" \
+    --clear-groups \
+    --inh-caps=-all \
+    --bounding-set=-all \
+    --no-new-privs \
+    -- sh -c 'umask 077; exec "$0" "$@"' "$BIN" "$@"

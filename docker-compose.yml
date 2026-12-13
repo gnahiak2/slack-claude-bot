@@ -1,0 +1,53 @@
+services:
+  bot:
+    build: .
+    image: slack-claude-bot:latest
+    # .env holds non-secret settings only (model, allowlists, log level, paths).
+    env_file:
+      - .env
+    # Secret files are mounted at /run/secrets/<name>. They are bind mounts, so
+    # the mode of the host file is what the bot sees: create them with
+    # scripts/init-secrets.sh (0600) and never commit them.
+    secrets:
+      - slack_bot_token
+      - slack_app_token
+      - encryption_keys
+    volumes:
+      # data/ holds sealed credentials + the uid/session/dedupe maps (root 0700).
+      # Each user's workspace lives under workspaces/<slackUserId>/ and their
+      # Claude config/transcripts under agent-state/<uid>/, both owned by that
+      # user's own numeric uid (20000-59999) so users are isolated from each
+      # other.
+      - ./data:/app/data
+      - ./workspaces:/app/workspaces
+      - ./agent-state:/app/agent-state
+    restart: unless-stopped
+    init: true
+    mem_limit: 2g
+    pids_limit: 512
+    # The bot runs as root only so it can chown each user's directories to that
+    # user's uid and then drop to it before spawning Claude (Claude Code also
+    # refuses bypassPermissions as root). The agent subprocess ends up as a
+    # non-root uid with no capabilities at all.
+    #   SETUID, SETGID  - become the Slack user's uid, clear supplementary groups
+    #   CHOWN           - hand workspaces/<id> and agent-state/<uid> to that uid
+    #   SETPCAP         - needed to drop the agent's capability bounding set;
+    #                     `setpriv --bounding-set=-all` is a silent no-op without it
+    user: "0:0"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - SETPCAP
+      - CHOWN
+
+secrets:
+  slack_bot_token:
+    file: ./secrets/slack_bot_token
+  slack_app_token:
+    file: ./secrets/slack_app_token
+  encryption_keys:
+    file: ./secrets/encryption_keys

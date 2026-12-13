@@ -1,0 +1,16 @@
+node_modules
+dist
+data
+workspaces
+agent-state
+secrets
+.env
+.env.*
+.git
+.gitignore
+*.log
+*.tsbuildinfo
+README.md
+slack-manifest.yaml
+docker-compose.yml
+scripts

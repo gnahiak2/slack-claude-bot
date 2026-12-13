@@ -1,0 +1,18 @@
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Runtime state: encrypted credentials, session map, per-user workspaces.
+data/
+workspaces/
+agent-state/
+
+# Secrets (created by scripts/init-secrets.sh; never commit)
+secrets/
+.env
+.env.*
+!.env.example
+
+*.log
+npm-debug.log*
+.DS_Store
