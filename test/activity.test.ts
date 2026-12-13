@@ -11,7 +11,6 @@ import {
   cleanDynamic,
   describeTool,
   displayPath,
-  doneFooter,
   formatDuration,
   isHiddenTool,
   outcomeTitle,
@@ -321,14 +320,8 @@ test("activity: duration formatting has no zero padding", () => {
   assert.equal(formatDuration(3_720_000), "1h 2m");
 });
 
-test("activity: the footer carries the answer duration and the model", () => {
-  assert.equal(doneFooter(63_000, "claude-opus-5-5"), "_done in 1m 3s · Opus 5.5_");
-  assert.equal(doneFooter(42_000, "claude-haiku-5-5"), "_done in 42s · Haiku 5.5_");
-  // A dated snapshot shows the same name; unknown ids are shown as they are.
-  assert.equal(doneFooter(1_000, "claude-haiku-4-5-20251001"), "_done in 1s · Haiku 4.5_");
-  assert.equal(doneFooter(1_000, "gpt-4"), "_done in 1s · gpt-4_");
-  assert.ok(!doneFooter(1_000, "claude-<bad>").includes("<"));
-});
+// The answer's stats footer (`_done in 1m 3s · Opus 5.5 · …_`) lives in
+// src/stats.ts with the rest of the stats rendering; see test/stats.test.ts.
 
 // ---------------------------------------------------------------------------
 // Block Kit

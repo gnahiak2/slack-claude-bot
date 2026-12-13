@@ -1,16 +1,22 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 
-import { AgentSdkEventAdapter } from "./adapters/agentSdk.js";
+import { AgentSdkEventAdapter, usageFromResult } from "./adapters/agentSdk.js";
 import { classifyToken } from "./credentials.js";
 import { type AgentErrorKind, classifyFailure } from "./errors.js";
-import { type AgentEvent, eventErrorKind } from "./events.js";
+import {
+  type AgentEvent,
+  type AgentUsage,
+  type AgentUsageReport,
+  eventErrorKind,
+} from "./events.js";
 import {
   AGENT_WRAPPER,
   type AgentDirs,
   agentSandboxAvailable,
 } from "./privileges.js";
 import { redact, registerSecret, unregisterSecret } from "./redact.js";
+import { applyGeneration } from "./tps.js";
 
 /**
  * Wrapper around the Claude Agent SDK `query()` call.
@@ -34,6 +40,9 @@ import { redact, registerSecret, unregisterSecret } from "./redact.js";
  *   sdk.d.ts:2142  Options.maxTurns
  *   sdk.d.ts:7052  SDKSystemMessage  { type: "system", subtype: "init", session_id, model }
  *   sdk.d.ts:6786  SDKResultMessage  { type: "result", subtype, result, session_id, is_error, total_cost_usd }
+ *   sdk.d.ts:6788  SDKResultSuccess  { duration_ms, duration_api_ms, num_turns, usage, modelUsage }
+ *   sdk.d.ts:1628  ModelUsage        { inputTokens, outputTokens, cacheReadInputTokens,
+ *                                     cacheCreationInputTokens, costUSD }
  *
  * SDK messages are translated to provider-neutral AgentEvents by
  * adapters/agentSdk.ts; nothing below depends on the Slack layer's rendering.
@@ -153,9 +162,14 @@ export interface RunQueryResult {
   totalCostUsd: number | null;
   /** The model this run actually used (from the SDK's init message). */
   model: string | null;
+  /** Token usage and generation timing, when a result message reported them. */
+  usage: AgentUsage | null;
   /** Why the run failed (auth, rate limit, overloaded, model, or none). */
   errorKind: AgentErrorKind;
 }
+
+/** Everything an outcome carries except usage, which `finish` attaches. */
+type RunOutcome = Omit<RunQueryResult, "usage">;
 
 const SESSION_MISSING_PATTERN =
   /no conversation found|session[^.]*not (found|exist)|invalid session|session id[^.]*(invalid|unknown)/i;
@@ -218,7 +232,7 @@ async function runQueryWithRetry(params: RunQueryParams): Promise<RunQueryResult
     } catch (err) {
       if (params.abortController?.signal.aborted) {
         gate.discard();
-        return abortedResult(null, params.model);
+        return { ...abortedResult(null, params.model), usage: null };
       }
 
       const message = errorText(err);
@@ -226,7 +240,7 @@ async function runQueryWithRetry(params: RunQueryParams): Promise<RunQueryResult
       if (kind !== "none") {
         gate.emit({ type: "error", kind: eventErrorKind(kind), message });
         gate.flush();
-        return failure(kind, message, resume, params.model);
+        return { ...failure(kind, message, resume, params.model), usage: null };
       }
 
       // A stale/missing session is the common case here: start a fresh
@@ -255,7 +269,7 @@ function failure(
   text: string,
   sessionId: string | null,
   model: string | null,
-): RunQueryResult {
+): RunOutcome {
   return {
     ok: false,
     aborted: false,
@@ -270,7 +284,7 @@ function failure(
 function abortedResult(
   sessionId: string | null,
   model: string | null,
-): RunQueryResult {
+): RunOutcome {
   return {
     ok: false,
     aborted: true,
@@ -326,17 +340,25 @@ async function runQueryOnce(
     emit: (event) => params.onEvent?.(event),
   });
 
-  const finish = (result: RunQueryResult): RunQueryResult => {
+  const finish = (outcome: RunOutcome): RunQueryResult => {
+    // Tokens per second comes from the stream windows this adapter measured,
+    // falling back to the SDK's API time when the stream carried no timing.
+    const usage =
+      usageReport === null
+        ? null
+        : applyGeneration(usageReport, adapter.generationSummary);
+
     adapter.finish({
-      ok: result.ok,
-      aborted: result.aborted,
-      text: result.text,
-      model: result.model,
-      costUsd: result.totalCostUsd,
-      sessionId: result.sessionId,
-      errorKind: result.errorKind,
+      ok: outcome.ok,
+      aborted: outcome.aborted,
+      text: outcome.text,
+      model: outcome.model,
+      costUsd: outcome.totalCostUsd,
+      sessionId: outcome.sessionId,
+      errorKind: outcome.errorKind,
+      usage,
     });
-    return result;
+    return { ...outcome, usage };
   };
 
   let sessionId: string | null = resume;
@@ -344,6 +366,7 @@ async function runQueryOnce(
   let sawResult = false;
   let isError = false;
   let totalCostUsd: number | null = null;
+  let usageReport: AgentUsageReport | null = null;
   let errorDetail = "";
   let apiErrorStatus: number | null = null;
   let assistantError = "";
@@ -368,6 +391,7 @@ async function runQueryOnce(
         if (typeof message.total_cost_usd === "number") {
           totalCostUsd = message.total_cost_usd;
         }
+        usageReport = usageFromResult(message);
 
         if (message.subtype === "success") {
           resultText = message.result ?? "";

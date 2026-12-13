@@ -90,3 +90,59 @@ test("PrefsStore: unsafe user ids are refused", async () => {
   await store.init();
   await assert.rejects(() => store.setModel("../../etc", "claude-opus-5-5"), /Invalid Slack user id/);
 });
+
+test("PrefsStore: the footer preference is independent of the model", async () => {
+  const file = await tempFile();
+  const store = new PrefsStore(file);
+  await store.init();
+  assert.equal(store.getFooter("U1"), null);
+
+  await store.setFooter("U1", "full");
+  assert.equal(store.getFooter("U1"), "full");
+
+  // Each setter keeps the other setting.
+  await store.setModel("U1", "claude-sonnet-5-5");
+  assert.equal(store.getFooter("U1"), "full");
+  assert.equal(store.getModel("U1"), "claude-sonnet-5-5");
+
+  await store.setFooter("U1", "off");
+  assert.equal(store.getModel("U1"), "claude-sonnet-5-5");
+  assert.equal(store.getFooter("U1"), "off");
+
+  // Clearing the model keeps the footer choice.
+  assert.equal(await store.clearModel("U1"), true);
+  assert.equal(store.getModel("U1"), null);
+  assert.equal(store.getFooter("U1"), "off");
+
+  // A footer-only user still has a record, and a second clear finds no model.
+  assert.equal(await store.clearModel("U1"), false);
+  assert.equal(store.getFooter("U1"), "off");
+
+  const reloaded = new PrefsStore(file);
+  await reloaded.init();
+  assert.equal(reloaded.getFooter("U1"), "off");
+  assert.equal(reloaded.getModel("U1"), null);
+
+  await store.setFooter("U2", "compact");
+  const again = new PrefsStore(file);
+  await again.init();
+  assert.equal(again.getFooter("U2"), "compact");
+  assert.equal(again.getModel("U2"), null);
+});
+
+test("PrefsStore: an unsafe user id is refused for the footer too", async () => {
+  const store = new PrefsStore(await tempFile());
+  await store.init();
+  await assert.rejects(() => store.setFooter("../etc", "off"), /Invalid Slack user id/);
+});
+
+test("PrefsStore: a stored footer value that is not a mode is ignored", async () => {
+  const file = await tempFile();
+  await writeJsonAtomic(file, {
+    version: 1,
+    users: { U1: { footer: "loud", updatedAt: "2026-12-13T00:00:00.000Z" } },
+  });
+  const store = new PrefsStore(file);
+  await store.init();
+  assert.equal(store.getFooter("U1"), null);
+});

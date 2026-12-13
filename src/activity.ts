@@ -17,7 +17,6 @@ import path from "node:path";
 import type { types } from "@slack/bolt";
 
 import type { AgentEvent } from "./events.js";
-import { modelDisplayName } from "./models.js";
 import { redact } from "./redact.js";
 
 /** Status of one action line. */
@@ -477,7 +476,6 @@ export class ActivityTracker {
 
 /** How a run ended: `running` while live, then the outcome word. */
 export type ActivityOutcome = "running" | "ok" | "failed" | "stopped";
-
 export interface ActivityView {
   tracker: ActivityTracker;
   outcome: ActivityOutcome;
@@ -618,14 +616,4 @@ export function activityFallbackText(
   if (outcome !== "running") return outcomeTitle(outcome);
   const title = tracker.currentPhase?.title ?? "Working…";
   return `Working… — ${title}`;
-}
-
-/**
- * The context line closing a finished answer:
- * `_done in 1m 3s · Opus 5.5_`.
- */
-export function doneFooter(elapsedMs: number, model: string): string {
-  const clean = cleanDynamic(redact(modelDisplayName(model)));
-  const shown = truncate(clean, 40) || "unknown";
-  return `_done in ${formatDuration(elapsedMs)} · ${shown}_`;
 }

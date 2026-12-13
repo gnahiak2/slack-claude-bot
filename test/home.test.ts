@@ -2,11 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { buildModelPolicy } from "../src/models.ts";
+import { emptyTotals } from "../src/usage.ts";
 import {
   HOME_CONNECT_ACTION_ID,
   HOME_DISCONNECT_ACTION_ID,
   HOME_MODEL_SELECT_ACTION_ID,
   HOME_RESET_ACTION_ID,
+  HOME_STATS_SELECT_ACTION_ID,
   MASK_MIN_LENGTH,
   formatSavedAt,
   homeActor,
@@ -318,4 +320,64 @@ test("home: saved timestamps are UTC and invalid values are omitted", () => {
   );
   assert.equal(text.includes("saved garbage"), false);
   assert.equal(text.includes("saved "), false);
+});
+
+// ---------------------------------------------------------------------------
+// Usage
+// ---------------------------------------------------------------------------
+
+test("home: the usage section shows the three ranges and the footer picker", () => {
+  const blocks = homeView(
+    state(
+      { state: "not_connected" },
+      {
+        usage: {
+          rows: [
+            {
+              label: "Today",
+              totals: { ...emptyTotals(), runs: 1, inputTokens: 1200, outputTokens: 300 },
+              costUsd: null,
+            },
+            {
+              label: "Last 7 days",
+              totals: { ...emptyTotals(), runs: 4, inputTokens: 8000, outputTokens: 1500 },
+              costUsd: null,
+            },
+            {
+              label: "All time",
+              totals: { ...emptyTotals(), runs: 21, inputTokens: 92_000, outputTokens: 21_000 },
+              costUsd: null,
+            },
+          ],
+          topModel: "claude-opus-5-5",
+          daily: [0, 0, 0, 0, 0, 0, 300],
+          footer: "compact",
+          usingDefault: true,
+        },
+      },
+    ),
+  ) as Array<Record<string, unknown>>;
+
+  const text = json(blocks);
+  assert.ok(text.includes("*Usage*"));
+  assert.ok(text.includes("*Today* · 1 run · 1.2k in · 300 out"));
+  assert.ok(text.includes("*Last 7 days* · 4 runs · 8k in · 1.5k out"));
+  assert.ok(text.includes("*All time* · 21 runs · 92k in · 21k out"));
+  assert.ok(text.includes("Most used: Opus 5.5"));
+  assert.ok(text.includes("output tokens, last 7 days"));
+  assert.ok(text.includes("*Stats footer*"));
+  assert.ok(text.includes("Compact (default)"));
+
+  const select = blocks
+    .flatMap((block) => (block.elements ?? []) as Array<Record<string, unknown>>)
+    .find((element) => element.action_id === HOME_STATS_SELECT_ACTION_ID);
+  assert.ok(select);
+  const options = select.options as Array<{ value: string }>;
+  assert.deepEqual(options.map((option) => option.value), ["compact", "full", "off"]);
+});
+
+test("home: without usage the section is simply absent", () => {
+  const text = json(homeView(state({ state: "not_connected" })));
+  assert.equal(text.includes("*Usage*"), false);
+  assert.equal(text.includes(HOME_STATS_SELECT_ACTION_ID), false);
 });

@@ -34,7 +34,9 @@ import {
 } from "./activity.js";
 import { type AgentEvent } from "./events.js";
 import { redact } from "./redact.js";
+import { formatRate } from "./stats.js";
 import { AnswerBuffer, appendedSince, planStreamChunks } from "./stream.js";
+import { TpsMeter } from "./tps.js";
 import {
   CoalescingThrottle,
   type Clock,
@@ -48,6 +50,8 @@ export const ANSWER_MIN_INTERVAL_MS = 1200;
 export const STATUS_MIN_INTERVAL_MS = 2000;
 /** `assistant.threads.setStatus` accepts at most 50 characters. */
 export const STATUS_LIMIT = 50;
+/** A live tokens-per-second rate is only shown this soon after streamed text. */
+export const LIVE_RATE_WINDOW_MS = 5000;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -71,8 +75,18 @@ export function parseBooleanFlag(raw: string | undefined, fallback: boolean): bo
 /**
  * Short `assistant.threads.setStatus` text for the current action (≤50 chars).
  * It reads as the end of "Claude …": "is thinking…", "is running `npm test`…".
+ *
+ * While answer text is streaming, a tokens-per-second rate replaces the action:
+ * "is writing… 84 tok/s". The rate itself is whatever the caller measured; this
+ * function never invents one.
  */
-export function statusText(action: PhaseAction | undefined): string {
+export function statusText(
+  action: PhaseAction | undefined,
+  tokensPerSecond: number | null = null,
+): string {
+  const rate = formatRate(tokensPerSecond);
+  if (rate !== null) return truncate(`is writing… ${rate}`, STATUS_LIMIT);
+
   if (!action) return "is thinking…";
   const plain = action.label.replace(/`/g, "");
   if (plain.length === 0) return "is thinking…";
@@ -328,6 +342,7 @@ export class LiveRun {
   readonly controller: AbortController;
   private readonly run: ActiveRun;
   private readonly tracker: ActivityTracker;
+  private readonly tps = new TpsMeter();
   private readonly startedAt = Date.now();
   private readonly answer = new AnswerBuffer();
   private readonly activityThrottle: CoalescingThrottle;
@@ -336,6 +351,7 @@ export class LiveRun {
   private activityTs: string | null = null;
   /** Serialized last render, so an identical edit is never sent. */
   private lastActivityRender = "";
+  private lastTextAt = 0;
   private finished = false;
   private stopRequested = false;
 
@@ -409,13 +425,49 @@ export class LiveRun {
     const changed = this.tracker.apply(event);
 
     if (event.type === "text_delta") {
+      this.lastTextAt = Date.now();
+      // The live rate is an estimate from streamed text until the call's real
+      // usage arrives (tps.ts); it is never labelled as one in Slack.
+      this.tps.noteText(event.text.length);
       this.answer.push(event.text);
       this.scheduleAnswer();
+    }
+
+    if (event.type === "api_call") {
+      // A real measured window replaces the estimate for the call it closed.
+      this.tps.addCall(event.outputTokens, event.generationMs);
+      void this.pushStatus();
     }
 
     // Before the first real tool call there is nothing to show, so nothing is
     // scheduled (and no message exists yet).
     if (changed) this.activityThrottle.schedule();
+  }
+
+  /**
+   * The current tokens-per-second rate, or null when no answer text is
+   * streaming right now (no rate while a tool runs, or after a pause).
+   */
+  private liveRate(): number | null {
+    if (this.finished) return null;
+    if (this.tracker.running) return null;
+    if (Date.now() - this.lastTextAt > LIVE_RATE_WINDOW_MS) return null;
+    return this.tps.liveTps;
+  }
+
+  /**
+   * Re-apply the status line with the current rate. StatusSetter dedupes and
+   * throttles internally (one update per 2s), so this rides along with edits
+   * that happen anyway instead of adding its own cadence.
+   */
+  private pushStatus(): Promise<void> {
+    return this.deps.status
+      .set(
+        this.deps.channel,
+        this.deps.threadTs,
+        statusText(this.tracker.currentAction, this.liveRate()),
+      )
+      .catch(() => undefined);
   }
 
   /** Finalize the answer, settle the plan, clear the status. */
@@ -491,7 +543,7 @@ export class LiveRun {
     await this.deps.status.set(
       this.deps.channel,
       this.deps.threadTs,
-      statusText(this.tracker.currentAction),
+      statusText(this.tracker.currentAction, this.liveRate()),
     );
   }
 
@@ -552,6 +604,10 @@ export class LiveRun {
 
     const chunks = planStreamChunks(shown);
     await this.applyChunks(chunks, shown);
+
+    // The rate rides along with an answer edit: status updates are throttled to
+    // one per 2 seconds, so this never adds its own edit cadence.
+    void this.pushStatus();
   }
 
   private async applyFinalAnswer(chunks: string[], tail: string): Promise<void> {
@@ -728,7 +784,7 @@ export class LiveRun {
       await this.deps.status.set(
         this.deps.channel,
         this.deps.threadTs,
-        statusText(this.tracker.currentAction),
+        statusText(this.tracker.currentAction, this.liveRate()),
         true,
       );
     }

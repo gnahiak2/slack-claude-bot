@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 
 import type { WebClient } from "@slack/web-api";
 
-import { LiveRun, RunRegistry, StatusSetter } from "../src/live.ts";
+import { LiveRun, RunRegistry, StatusSetter, statusText } from "../src/live.ts";
+import type { Clock } from "../src/throttle.ts";
 
 /**
  * The plan message is posted lazily: a run that only chats must leave nothing
@@ -67,6 +68,7 @@ function liveRun(
   client: WebClient,
   logs: string[],
   streamResponses = false,
+  clock?: Clock,
 ): { live: LiveRun; registry: RunRegistry } {
   const registry = new RunRegistry();
   const live = new LiveRun({
@@ -82,7 +84,7 @@ function liveRun(
     streamResponses,
     nativeStreaming: false,
     registry,
-    status: new StatusSetter(client, (message) => logs.push(message)),
+    status: new StatusSetter(client, (message) => logs.push(message), clock),
     log: (message) => logs.push(message),
   });
   return { live, registry };
@@ -173,3 +175,75 @@ test("live: a stopped run's final plan says Stopped and its phase is an error", 
   assert.ok(body.includes("*Stopped*"));
   assert.ok(body.includes("✗"), "unfinished work is marked as an error");
 });
+
+// ---------------------------------------------------------------------------
+// Tokens per second
+// ---------------------------------------------------------------------------
+
+test("live: the status line shows the rate only while answer text streams", () => {
+  const thinking = statusText(undefined);
+  assert.equal(thinking, "is thinking…");
+  assert.equal(statusText(undefined, 84.4), "is writing… 84 tok/s");
+  assert.equal(statusText(undefined, null), "is thinking…");
+
+  const action = {
+    id: "t1",
+    label: "running `npm test`",
+    status: "running" as const,
+    repeat: 1,
+  };
+  assert.equal(statusText(action), "is running npm test…");
+  // A rate wins over the action (the tool is not what is running any more).
+  assert.equal(statusText(action, 84), "is writing… 84 tok/s");
+  // The status field is capped at 50 characters.
+  assert.ok(statusText(undefined, 12345.6).length <= 50);
+});
+
+test("live: a measured call puts its rate on the status line", async () => {
+  const { client, posted, statuses } = recordingClient();
+  const state = { now: 0 };
+  const clock: Clock = {
+    now: () => state.now,
+    setTimeout: (fn) => setTimeout(fn, 0),
+    clearTimeout: () => undefined,
+  };
+
+  const { live } = liveRun(client, [], false, clock);
+  await live.start();
+
+  // The status is throttled to one update per 2s: move the clock past it.
+  state.now = 2_100;
+  live.onEvent({ type: "text_delta", text: "Here is the answer." });
+  live.onEvent({ type: "api_call", outputTokens: 168, generationMs: 2_000 });
+  await settle();
+
+  assert.ok(
+    statuses.includes("is writing… 84 tok/s"),
+    `statuses: ${statuses.join(" | ")}`,
+  );
+  // The counter never adds an edit of its own: the plan was never posted.
+  assert.equal(posted.filter((message) => message.blocks).length, 0);
+
+  await live.finish({ state: "ok", chunks: ["Here is the answer."] });
+  assert.equal(statuses.at(-1), "", "the status is cleared at the end");
+});
+
+/** The fake client plus a recording `assistant.threads.setStatus`. */
+function recordingClient(): {
+  client: WebClient;
+  posted: Recorded[];
+  statuses: string[];
+} {
+  const base = fakeClient();
+  const statuses: string[] = [];
+  const holder = base.client as unknown as {
+    assistant: {
+      threads: { setStatus: (args: { status: string }) => Promise<unknown> };
+    };
+  };
+  holder.assistant.threads.setStatus = async (args) => {
+    statuses.push(args.status);
+    return { ok: true };
+  };
+  return { client: base.client, posted: base.posted, statuses };
+}

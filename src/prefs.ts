@@ -1,15 +1,26 @@
+import type { FooterMode } from "./stats.js";
 import { Mutex, isSafeSlackId, readJsonFile, writeJsonAtomic } from "./store.js";
 
 /**
- * Per-user model preference: `data/prefs.json`.
+ * Per-user preferences: `data/prefs.json`.
  *
- * Not secret (a model name), but it lives next to the credential store, so it
+ * Two settings live here, one record per user:
+ *
+ *   model    the model their messages run on (a model id)
+ *   footer   their stats-footer preference (`!stats on|off|full`, App Home)
+ *
+ * Neither is secret, but the file lives next to the credential store, so it
  * uses the same atomic write path: temp file + fsync + rename, mode 0600, read
- * and write both repairing the mode. Mutations are serialized per store.
+ * and write both repairing the mode. Mutations are serialized per store, and
+ * each setter only touches its own field (a model change never drops the
+ * footer choice, and the reverse).
  */
 
 export interface PrefRecord {
-  model: string;
+  /** Saved model id. Absent when the user never picked one. */
+  model?: string;
+  /** Stats-footer preference. Absent means "use STATS_FOOTER". */
+  footer?: FooterMode;
   updatedAt: string;
 }
 
@@ -45,24 +56,55 @@ export class PrefsStore {
   async setModel(userId: string, model: string): Promise<void> {
     if (!isSafeSlackId(userId)) throw new Error("Invalid Slack user id");
     await this.mutex.run(async () => {
-      this.users = {
-        ...this.users,
-        [userId]: { model, updatedAt: new Date().toISOString() },
-      };
-      await this.persist();
+      await this.patch(userId, { model });
     });
   }
 
-  /** Forget this user's choice (back to the server default). True when removed. */
+  /** Forget this user's model choice (back to the server default). */
   async clearModel(userId: string): Promise<boolean> {
     return this.mutex.run(async () => {
-      if (!Object.prototype.hasOwnProperty.call(this.users, userId)) return false;
+      const record = this.users[userId];
+      if (!record || record.model === undefined) return false;
+
       const next = { ...this.users };
-      delete next[userId];
+      if (record.footer === undefined) {
+        delete next[userId];
+      } else {
+        next[userId] = { footer: record.footer, updatedAt: new Date().toISOString() };
+      }
       this.users = next;
       await this.persist();
       return true;
     });
+  }
+
+  /** The saved stats-footer preference, or null when they never picked one. */
+  getFooter(userId: string): FooterMode | null {
+    const record = this.users[userId];
+    const value = record?.footer;
+    if (value !== "compact" && value !== "full" && value !== "off") return null;
+    return value;
+  }
+
+  async setFooter(userId: string, footer: FooterMode): Promise<void> {
+    if (!isSafeSlackId(userId)) throw new Error("Invalid Slack user id");
+    await this.mutex.run(async () => {
+      await this.patch(userId, { footer });
+    });
+  }
+
+  /** Merge one field into this user's record, keeping the other settings. */
+  private async patch(userId: string, change: Partial<PrefRecord>): Promise<void> {
+    const previous = this.users[userId];
+    this.users = {
+      ...this.users,
+      [userId]: {
+        ...previous,
+        ...change,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    await this.persist();
   }
 
   private persist(): Promise<void> {

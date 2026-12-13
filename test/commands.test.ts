@@ -92,3 +92,37 @@ test("the bang is required and the command cannot be glued to a mention", () => 
   assert.equal(parseBangCommand("! model"), null);
   assert.deepEqual(parseBangCommand("<@U0BOT>!model", BOT), { kind: "model", argument: "" });
 });
+
+test("!stats is a command with an optional argument", () => {
+  assert.deepEqual(parseBangCommand("!stats"), { kind: "stats", argument: "" });
+  assert.deepEqual(parseBangCommand("  !STATS  "), { kind: "stats", argument: "" });
+  assert.deepEqual(parseBangCommand("<@U0BOT> !stats", BOT), {
+    kind: "stats",
+    argument: "",
+  });
+  assert.deepEqual(parseBangCommand("<@U0BOT|claude> !stats on", BOT), {
+    kind: "stats",
+    argument: "on",
+  });
+  assert.deepEqual(parseBangCommand("!stats on"), { kind: "stats", argument: "on" });
+  assert.deepEqual(parseBangCommand("!stats off"), { kind: "stats", argument: "off" });
+  assert.deepEqual(parseBangCommand("!stats full"), { kind: "stats", argument: "full" });
+  assert.deepEqual(parseBangCommand("!stats all"), { kind: "stats", argument: "all" });
+  // The argument keeps its case and inner spacing, like `!model`.
+  assert.deepEqual(parseBangCommand("!stats  Full "), { kind: "stats", argument: "Full" });
+  assert.deepEqual(parseBangCommand("!stats\ton"), { kind: "stats", argument: "on" });
+});
+
+test("!stats near misses are ordinary prompts", () => {
+  assert.equal(parseBangCommand("!statistics"), null);
+  assert.equal(parseBangCommand("!stats2"), null);
+  assert.equal(parseBangCommand("stats"), null);
+  assert.equal(parseBangCommand("show me !stats"), null);
+  // No whitespace after the command: not glued input, so not a command.
+  assert.equal(parseBangCommand("!stats!"), null);
+  // A longer argument is still `!stats` (the handler explains the options).
+  assert.deepEqual(parseBangCommand("!stats on please"), {
+    kind: "stats",
+    argument: "on please",
+  });
+});

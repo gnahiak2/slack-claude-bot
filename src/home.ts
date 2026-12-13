@@ -26,6 +26,11 @@ import {
 } from "./credentials.js";
 import { modelDisplayName, modelSelectElement, type ModelPolicy } from "./models.js";
 import { redact } from "./redact.js";
+import {
+  usageBlocks,
+  type FooterMode,
+  type StatsRow,
+} from "./stats.js";
 import { isSafeSlackId } from "./store.js";
 
 export const HOME_CONNECT_ACTION_ID = "claude_home_connect";
@@ -33,6 +38,8 @@ export const HOME_DISCONNECT_ACTION_ID = "claude_home_disconnect";
 export const HOME_MODEL_SELECT_ACTION_ID = "claude_home_model_select";
 export const HOME_RESET_ACTION_ID = "claude_home_reset";
 export const HOME_MODEL_BLOCK_ID = "claude_home_model_block";
+export const HOME_STATS_SELECT_ACTION_ID = "claude_home_stats_select";
+export const HOME_STATS_BLOCK_ID = "claude_home_stats_block";
 
 /** Tokens shorter than this only ever show `…last4`. */
 export const MASK_MIN_LENGTH = 20;
@@ -85,6 +92,19 @@ export type HomeCredential =
   | { state: "unavailable" }
   | { state: "disallowed"; kind: CredentialKind; masked: string };
 
+/** The per-user numbers behind the "Usage" section. */
+export interface HomeUsage {
+  /** Today / last 7 days / all time, with the cost already resolved. */
+  rows: StatsRow[];
+  /** Full id of the most used model, or null when there are no runs. */
+  topModel: string | null;
+  /** Output tokens per day, oldest first (7 days). */
+  daily: readonly number[];
+  footer: FooterMode;
+  /** True when the user never picked a footer mode; the server default applies. */
+  usingDefault: boolean;
+}
+
 export interface HomeState {
   /** Display only; also the id the caller resolved from body.user.id. */
   userId: string;
@@ -99,6 +119,8 @@ export interface HomeState {
   sessions: number;
   /** ALLOWED_CREDENTIAL_TYPES, for the "disallowed" explanation. */
   allowed: Set<CredentialType>;
+  /** Usage stats. Omitted only when the caller has none to show. */
+  usage?: HomeUsage;
 }
 
 // ---------------------------------------------------------------------------
@@ -326,6 +348,7 @@ function helpBlocks(): types.KnownBlock[] {
     context(
       "`/claude-login` connect · `/claude-logout` disconnect · `/claude-reset` clear sessions · " +
         "`/claude-model` pick a model · `!model` in a DM or thread picks a model too · " +
+        "`!stats` shows your usage (and `!stats on|off|full` sets the footer) · " +
         "`!stop` in a thread stops a run.",
     ),
   ];
@@ -350,6 +373,19 @@ export function homeView(state: HomeState): types.KnownBlock[] {
   add(() => accountBlocks(state));
   add(() => modelBlocks(state));
   add(() => sessionsBlocks(state));
+  add(() =>
+    state.usage === undefined
+      ? []
+      : usageBlocks({
+          rows: state.usage.rows,
+          topModel: state.usage.topModel,
+          spark: state.usage.daily,
+          footer: state.usage.footer,
+          usingDefault: state.usage.usingDefault,
+          actionId: HOME_STATS_SELECT_ACTION_ID,
+          blockId: HOME_STATS_BLOCK_ID,
+        }),
+  );
   add(helpBlocks);
 
   // Slack allows 100 blocks in a Home view.

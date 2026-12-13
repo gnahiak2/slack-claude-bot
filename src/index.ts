@@ -1,12 +1,13 @@
 import { App, LogLevel } from "@slack/bolt";
+import type { types } from "@slack/bolt";
 import type { WebClient } from "@slack/web-api";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
 import { publicErrorText, runQuery } from "./agent.js";
-import { doneFooter } from "./activity.js";
 import { type BangCommand, parseBangCommand, stripMention } from "./commands.js";
 import {
+  type CredentialKind,
   classifyToken,
   describeAllowedCredentialTypes,
   describeCredentialKind,
@@ -21,7 +22,9 @@ import {
   HOME_DISCONNECT_ACTION_ID,
   HOME_MODEL_SELECT_ACTION_ID,
   HOME_RESET_ACTION_ID,
+  HOME_STATS_SELECT_ACTION_ID,
   type HomeCredential,
+  type HomeUsage,
   homeActor,
   homeView,
   maskCredential,
@@ -70,9 +73,25 @@ import { redact, registerSecret } from "./redact.js";
 import { loadRuntimeSecrets } from "./secrets.js";
 import { markdownToMrkdwn, replyChunks, splitForSlack } from "./slackFormat.js";
 import {
+  canSeeWorkspaceStats,
+  costFor,
+  doneFooter,
+  footerSavedText,
+  isFooterMode,
+  parseFooterMode,
+  parseFooterPreference,
+  parseShowCostMode,
+  parseUserIdList,
+  showCostEnabled,
+  statsCardBlocks,
+  workspaceStatsBlocks,
+  type StatsRow,
+} from "./stats.js";
+import {
   buildThreadContext,
   type SlackThreadMessage,
 } from "./threadContext.js";
+import { UsageStore, type UsageEntry, type UsageRange, type UsageTotals } from "./usage.js";
 import {
   collectUploads,
   formatBytes,
@@ -98,6 +117,7 @@ const SESSIONS_FILE = path.join(DATA_DIR, "sessions.json");
 const UIDS_FILE = path.join(DATA_DIR, "uids.json");
 const DEDUPE_FILE = path.join(DATA_DIR, "dedupe.json");
 const PREFS_FILE = path.join(DATA_DIR, "prefs.json");
+const USAGE_FILE = path.join(DATA_DIR, "usage.json");
 
 function parseLogLevel(raw: string | undefined): LogLevel {
   switch ((raw ?? "").trim().toLowerCase()) {
@@ -113,13 +133,7 @@ function parseLogLevel(raw: string | undefined): LogLevel {
 }
 
 function parseAllowedUsers(): Set<string> {
-  const raw = process.env.ALLOWED_SLACK_USER_IDS ?? "";
-  return new Set(
-    raw
-      .split(",")
-      .map((part) => part.trim())
-      .filter((part) => part.length > 0),
-  );
+  return parseUserIdList(process.env.ALLOWED_SLACK_USER_IDS);
 }
 
 /** One line per attached file for the prompt. */
@@ -256,6 +270,13 @@ async function main(): Promise<void> {
     process.env.ALLOWED_CREDENTIAL_TYPES,
   );
 
+  // `!stats all` is admin-only: ADMIN_SLACK_USER_IDS unset means nobody, never
+  // everybody. Footer and cost visibility are process defaults that a user can
+  // override with `!stats` / App Home.
+  const adminUsers = parseUserIdList(process.env.ADMIN_SLACK_USER_IDS);
+  const statsFooterMode = parseFooterMode(process.env.STATS_FOOTER);
+  const showCostMode = parseShowCostMode(process.env.SHOW_COST);
+
   // data/ becomes root-only, workspaces/ and agent-state/ get root-owned
   // parents; each user's subdirectories are handed to their own uid.
   const agentPaths = await prepareRuntimeDirs({
@@ -279,9 +300,17 @@ async function main(): Promise<void> {
   await dedupe.init();
   const prefs = new PrefsStore(PREFS_FILE);
   await prefs.init();
+  const usage = new UsageStore(USAGE_FILE);
+  await usage.init();
 
   log(
     `models: default=${modelPolicy.defaultModel} allowed=${modelPolicy.allowed.join(", ")}`,
+  );
+
+  log(
+    `stats: footer=${statsFooterMode} showCost=${showCostMode} admins=${
+      adminUsers.size === 0 ? "none" : adminUsers.size
+    }`,
   );
 
   log(
@@ -336,6 +365,41 @@ async function main(): Promise<void> {
     return { state: "connected", kind, masked, savedAt: read.savedAt };
   }
 
+  /** The credential shape a Home snapshot knows, for SHOW_COST decisions. */
+  function credentialKindOf(credential: HomeCredential): CredentialKind | null {
+    if (credential.state === "connected" || credential.state === "disallowed") {
+      return credential.kind;
+    }
+    return null;
+  }
+
+  /**
+   * Today / last 7 days / all time, with the cost each row may show. Shared by
+   * the `!stats` card and the Home "Usage" section so both always agree.
+   */
+  function statsRows(
+    kind: CredentialKind | null,
+    totalsFor: (range: UsageRange) => UsageTotals,
+  ): StatsRow[] {
+    const row = (label: string, range: UsageRange): StatsRow => {
+      const totals = totalsFor(range);
+      return { label, totals, costUsd: costFor(totals, showCostMode, kind) };
+    };
+    return [row("Today", "today"), row("Last 7 days", "week"), row("All time", "all")];
+  }
+
+  /**
+   * Persist one finished run. Stats are a side effect of a run, never a reason
+   * for it to fail: every error is logged and swallowed.
+   */
+  async function recordUsage(userId: string, entry: UsageEntry): Promise<void> {
+    try {
+      await usage.record(userId, entry);
+    } catch (err) {
+      log(`could not record usage for user=${userId}: ${publicErrorText(err)}`);
+    }
+  }
+
   /**
    * Rebuild and publish this user's Home tab. Every open and every change calls
    * this: it reads the stores fresh, so the view can never go stale, and each
@@ -347,6 +411,17 @@ async function main(): Promise<void> {
       const credential = await homeCredential(userId);
       const savedModel = prefs.getModel(userId);
       const resolution = resolveModel({ preference: savedModel, policy: modelPolicy });
+      const savedFooter = prefs.getFooter(userId);
+
+      const stats: HomeUsage = {
+        rows: statsRows(credentialKindOf(credential), (range) =>
+          usage.totalsFor(userId, range),
+        ),
+        topModel: usage.topModel(userId),
+        daily: usage.dailyOutputTokens(userId),
+        footer: savedFooter ?? statsFooterMode,
+        usingDefault: savedFooter === null,
+      };
 
       const blocks = homeView({
         userId,
@@ -358,6 +433,7 @@ async function main(): Promise<void> {
         },
         sessions: sessions.countForUser(userId),
         allowed: allowedCredentialTypes,
+        usage: stats,
       });
 
       await client.views.publish({
@@ -448,6 +524,12 @@ async function main(): Promise<void> {
       );
       return;
     }
+
+    // Footer for this run: the user's `!stats` choice (else STATS_FOOTER), and
+    // whether a cost belongs in it (billed API key vs notional subscription).
+    const footerMode = prefs.getFooter(userId) ?? statsFooterMode;
+    const footerShowsCost = showCostEnabled(showCostMode, credentialKind);
+    const billed = credentialKind === "api_key";
 
     // A leading `--model <alias|id|display name>` overrides the saved
     // preference for this run only. It is stripped here, so the prompt never
@@ -615,6 +697,12 @@ async function main(): Promise<void> {
             ? "_stopped._"
             : "_that run stopped before I finished. ask again to pick it back up._",
         );
+        await recordUsage(userId, {
+          outcome: "stopped",
+          model: result.model ?? model,
+          usage: result.usage,
+          billed,
+        });
         await live.finish({ state: "stopped", chunks });
         return;
       }
@@ -629,20 +717,40 @@ async function main(): Promise<void> {
           detail,
           describeCredentialKind(credentialKind),
         );
+        await recordUsage(userId, {
+          outcome: "failed",
+          model: result.model ?? model,
+          usage: result.usage,
+          billed,
+        });
         await live.finish({ state: "failed", chunks: [failureText] });
         return;
       }
 
       // The streaming path and this path share replyChunks(), so the final
       // message is identical whether or not it streamed: redact, mrkdwn,
-      // split, and one `_done in … · model_` footer on the last message.
+      // split, and one stats footer on the last message.
       const effectiveModel = result.model ?? model;
-      const footer = doneFooter(live.elapsedMs, effectiveModel);
+      const footer = doneFooter(live.elapsedMs, effectiveModel, {
+        usage: result.usage,
+        mode: footerMode,
+        showCost: footerShowsCost,
+      });
+
+      // Recorded before the answer is posted: the numbers for this run are part
+      // of the run, and the Home tab may be opened the moment the reply lands.
+      await recordUsage(userId, {
+        outcome: "ok",
+        model: effectiveModel,
+        usage: result.usage,
+        billed,
+      });
+
       await live.finish({
         state: "ok",
         chunks: replyChunks(result.text, footer),
         model: effectiveModel,
-        tail: `\n\n${footer}`,
+        tail: footer.length > 0 ? `\n\n${footer}` : "",
       });
     } catch (err) {
       const raw = withoutWorkspacePath(publicErrorText(err), agent.workspaceDir);
@@ -651,6 +759,12 @@ async function main(): Promise<void> {
         raw,
         describeCredentialKind(credentialKind),
       );
+      await recordUsage(userId, {
+        outcome: "failed",
+        model,
+        usage: null,
+        billed,
+      });
       await live.finish({ state: "failed", chunks: [failureText] });
       log(`thread ${threadKey} failed user=${userId}: ${raw}`);
     }
@@ -719,7 +833,7 @@ async function main(): Promise<void> {
     threadTs: string;
     userId: string;
     text: string;
-    blocks?: ReturnType<typeof modelPickerBlocks>;
+    blocks?: types.KnownBlock[];
   }): Promise<void> {
     try {
       await client.chat.postEphemeral({
@@ -836,13 +950,135 @@ async function main(): Promise<void> {
     await publishHome(userId);
   }
 
-  /** Route a parsed `!stop` / `!model` message. Both are claimed before this. */
+  /**
+   * `!stats` — the usage card (today / last 7 days / all time), the footer
+   * preference (`on|off|full`) or, for admins, the workspace view (`all`).
+   * Ephemeral in every case: usage is nobody else's business in a shared
+   * channel.
+   *
+   * No Claude credential is needed: stats exist regardless, and a user without
+   * a stored credential simply gets a card without a cost (SHOW_COST can only
+   * resolve a credential kind that exists).
+   */
+  async function statsCommand(args: {
+    channel: string;
+    threadTs: string;
+    userId: string;
+    argument: string;
+  }): Promise<void> {
+    const { channel, threadTs, userId, argument } = args;
+
+    if (allowedUsers.size > 0 && !allowedUsers.has(userId)) {
+      await replyEphemeral({
+        channel,
+        threadTs,
+        userId,
+        text: "Sorry — this bot is limited to an approved list of users. Ask an admin to add your Slack user ID.",
+      });
+      return;
+    }
+
+    if (!isSafeSlackId(userId)) return;
+
+    // `!stats on|off|full`: the same per-user preference the Home picker saves.
+    const preference = parseFooterPreference(argument);
+    if (preference !== null) {
+      try {
+        await prefs.setFooter(userId, preference);
+      } catch (err) {
+        log(`could not save footer preference for user=${userId}: ${publicErrorText(err)}`);
+        await replyEphemeral({
+          channel,
+          threadTs,
+          userId,
+          text: ":warning: I couldn't save that. Please try `!stats` again.",
+        });
+        return;
+      }
+      await replyEphemeral({
+        channel,
+        threadTs,
+        userId,
+        text: footerSavedText(preference),
+      });
+      log(`stats footer saved for user=${userId} mode=${preference}`);
+      await publishHome(userId);
+      return;
+    }
+
+    if (argument.trim().toLowerCase() === "all") {
+      await workspaceStats({ channel, threadTs, userId });
+      return;
+    }
+
+    if (argument.length > 0) {
+      const extra = canSeeWorkspaceStats(userId, adminUsers)
+        ? ", `!stats all` shows the whole workspace"
+        : "";
+      await replyEphemeral({
+        channel,
+        threadTs,
+        userId,
+        text:
+          "`!stats` shows your usage, `!stats on|off|full` sets the footer" +
+          `${extra}.`,
+      });
+      return;
+    }
+
+    const credential = await homeCredential(userId);
+    const blocks = statsCardBlocks({
+      rows: statsRows(credentialKindOf(credential), (range) =>
+        usage.totalsFor(userId, range),
+      ),
+      topModel: usage.topModel(userId),
+      spark: usage.dailyOutputTokens(userId),
+    });
+    await replyEphemeral({
+      channel,
+      threadTs,
+      userId,
+      text: "Your Claude usage",
+      blocks,
+    });
+  }
+
+  /** `!stats all`: workspace totals and the five heaviest users. Admins only. */
+  async function workspaceStats(args: {
+    channel: string;
+    threadTs: string;
+    userId: string;
+  }): Promise<void> {
+    if (!canSeeWorkspaceStats(args.userId, adminUsers)) {
+      await replyEphemeral({
+        ...args,
+        text: "Not allowed: workspace-wide usage is limited to admins.",
+      });
+      return;
+    }
+
+    const credential = await homeCredential(args.userId);
+    const blocks = workspaceStatsBlocks({
+      rows: statsRows(credentialKindOf(credential), (range) =>
+        usage.workspaceTotals(range),
+      ),
+      users: usage.topUsers(5),
+      userCount: usage.userCount,
+    });
+    await replyEphemeral({ ...args, text: "Workspace usage", blocks });
+  }
+
+  /** Route a parsed `!stop` / `!model` / `!stats` message. All are claimed first. */
   async function runBangCommand(
     command: BangCommand,
     args: { channel: string; threadTs: string; userId: string },
   ): Promise<void> {
     if (command.kind === "stop") {
       await stopInThread(args.channel, args.threadTs, args.userId);
+      return;
+    }
+    if (command.kind === "stats") {
+      await statsCommand({ ...args, argument: command.argument });
       return;
     }
     await modelCommand({ ...args, argument: command.argument });
@@ -1095,6 +1331,36 @@ async function main(): Promise<void> {
     await publishHome(userId);
   });
 
+  /**
+   * The Home stats-footer picker. Same per-user preference as `!stats
+   * on|off|full`; the whole tab is republished instead of an ephemeral message
+   * being replaced.
+   */
+  app.action(HOME_STATS_SELECT_ACTION_ID, async ({ ack, body, action }) => {
+    await ack();
+    const userId = homeActor(body);
+    if (!userId) return;
+
+    const selected =
+      (action as unknown as { selected_option?: { value?: string } | null })
+        .selected_option?.value ?? "";
+
+    if (!isFooterMode(selected)) {
+      log(`App Home stats-footer selection rejected for user=${userId}`);
+      await publishHome(userId);
+      return;
+    }
+
+    try {
+      await prefs.setFooter(userId, selected);
+      log(`stats footer saved for user=${userId} mode=${selected}`);
+    } catch (err) {
+      log(`could not save footer preference for user=${userId}: ${publicErrorText(err)}`);
+    }
+
+    await publishHome(userId);
+  });
+
   // -- slash commands -------------------------------------------------------
 
   app.command("/claude-login", async ({ ack, body, client: commandClient }) => {
@@ -1327,7 +1593,7 @@ async function main(): Promise<void> {
   log(
     `ready (model=${modelPolicy.defaultModel}, models=${modelPolicy.allowed.length}, allowedUsers=${
       allowedUsers.size === 0 ? "all" : allowedUsers.size
-    }, credentials=${describeAllowedCredentialTypes(allowedCredentialTypes)}, activitySteps=${activitySteps}, stream=${streamResponses ? "on" : "off"}, nativeStream=${nativeStreaming ? "auto" : "off"}, data=${DATA_DIR}, workspaces=${WORKSPACES_DIR})`,
+    }, credentials=${describeAllowedCredentialTypes(allowedCredentialTypes)}, activitySteps=${activitySteps}, stream=${streamResponses ? "on" : "off"}, nativeStream=${nativeStreaming ? "auto" : "off"}, statsFooter=${statsFooterMode}, showCost=${showCostMode}, admins=${adminUsers.size}, data=${DATA_DIR}, workspaces=${WORKSPACES_DIR})`,
   );
 
   const shutdown = async (signal: string): Promise<void> => {

@@ -21,6 +21,11 @@ from files, never from the environment.
   thread), or for one message only with a leading `--model <alias|id|name>`. The
   model used is shown in the footer of every answer
   (`_done in 1m 3s · Opus 5.5_`).
+- Every answer also ends with its measured speed and token usage
+  (`_done in 1m 3s · Opus 5.5 · 84 tok/s · 12.3k in · 2.1k out · $0.04_`), the
+  live status line shows the rate while Claude writes, and `!stats` (or the
+  Home tab) shows today / last 7 days / all time with a 7-day sparkline. The
+  footer is configurable per user with `!stats on|off|full`.
 - Threads keep a Claude session (`resume`), so follow-ups have context. Sessions
   are per Slack user: a second user's first message in the same thread gets a
   compact transcript instead of someone else's session.
@@ -58,7 +63,7 @@ The manifest requests `channels:history`, `groups:history`, `mpim:history`
 the event/command scopes. Publishing the Home tab (`views.publish`) needs no
 extra scope; it is per user, so only that person sees their own dashboard. It
 also subscribes to `message.channels` and `message.groups`, but only so `!stop`
-and `!model` work in a channel thread: every other channel message is ignored
+and `!model` / `!stats` work in a channel thread: every other channel message is ignored
 before any work is done. Whenever a scope **or an event subscription or a slash
 command** changes you must **reinstall the app and re-authorise it** (OAuth &
 Permissions → *Reinstall to Workspace*), otherwise Slack keeps issuing tokens
@@ -155,6 +160,9 @@ group thread the bot is in, or alongside an `@Claude` mention:
 | --- | --- |
 | `!model` | Replies to you only with your current model and the same picker as `/claude-model`. Picking one saves it and refreshes your Home tab. |
 | `!model sonnet` | Sets your saved model (aliases and the allow list are the same as `/claude-model`); `!model default` resets it. |
+| `!stats` | Replies to you only with your usage: today, last 7 days and all time (runs, tokens in/out, average tok/s, cost per `SHOW_COST`, most used model) plus a 7-day sparkline. |
+| `!stats on` / `off` / `full` | Sets your stats footer: compact (default), off, or full (adds turns, API time and a per-model breakdown). |
+| `!stats all` | Admins only (`ADMIN_SLACK_USER_IDS`): workspace totals and the five users with the most tokens. |
 | `!stop` | Stops the run you started in that thread. |
 
 Everything the commands do is also on the bot's **Home** tab, which is built per
@@ -182,7 +190,11 @@ views are published per `user_id`, so nobody sees anyone else's):
   exactly like `/claude-model` or `!model`.
 - **Sessions** — how many thread sessions you own, and **Reset all sessions**
   (confirmed), exactly like `/claude-reset`.
-- **Help** — the slash commands, `!model` and `!stop`.
+- **Usage** — today, last 7 days and all time: runs, tokens in/out, average
+  tok/s and (when `SHOW_COST` allows it) cost, the most used model, and a 7-day
+  output-token sparkline in a context line. The same section has a **Stats
+  footer** dropdown (compact / full / off), exactly like `!stats on|off|full`.
+- **Help** — the slash commands, `!model`, `!stats` and `!stop`.
 
 The tab is rebuilt from scratch on every `app_home_opened` and after every
 change made from the tab or by a slash command; if one section fails to build it
@@ -236,9 +248,15 @@ lazily, on the first real tool call, and edited in place:
   marked as errors for Stopped/Failed.
 - The answer streams into the thread below the plan as Claude writes it.
   `STREAM_RESPONSES=false` turns streaming off; the final text is the same
-  either way (same mrkdwn conversion, footer and redaction).
-- The answer's last message ends with a footer such as
-  `_done in 1m 3s · Opus 5.5_`. Answers are split at ~3900 characters
+  either way (same mrkdwn conversion, footer and redaction). While text is
+  streaming, the short status line switches from the current action to the
+  measured rate (`is writing… 84 tok/s`); that only rides along with edits that
+  happen anyway, at most one every 2 seconds.
+- The answer's last message ends with a stats footer such as
+  `_done in 1m 3s · Opus 5.5 · 84 tok/s · 12.3k in · 2.1k out · $0.04_`
+  (see [Usage and stats](#usage-and-stats); `STATS_FOOTER` and `!stats` decide
+  how much of it is shown, `SHOW_COST` decides whether a cost appears at all).
+  Answers are split at ~3900 characters
   per message, which is the comfortable limit for a plain `text` message; code
   fences are closed and reopened at a split and an empty code block is never
   emitted.
@@ -317,7 +335,8 @@ is two tokens: the model is the longest value that is in the allow list.
 
 The flag is stripped before Claude sees the message and is never saved. The
 model that ran is shown in the footer of the last message of the reply, together
-with how long the run took: `_done in 1m 3s · Haiku 5.5_`.
+with how long the run took: `_done in 1m 3s · Haiku 5.5 · 78 tok/s · …_` (see
+[Usage and stats](#usage-and-stats) for the rest of the line).
 
 Resolution order, highest first:
 
@@ -337,6 +356,128 @@ continues on the new model.
 
 If Claude Code refuses a model for that user's account or plan, the reply is
 classified as a model error and suggests `/claude-model` to pick another one.
+
+## Usage and stats
+
+### The per-run footer
+
+Every successful answer ends with one italic stats line. Compact (the default):
+
+```
+_done in 1m 3s · Opus 5.5 · 84 tok/s · 12.3k in · 2.1k out · 9.8k cached · $0.04_
+```
+
+- **`84 tok/s`** is output tokens per second of *generation time* (see below).
+- **`12.3k in` / `2.1k out`** are the run's input and output tokens across every
+  model call it made, subagents included. **`9.8k cached`** appears only when
+  there were cache reads. Counts are shortened to `950`, `12.3k`, `1.2M`.
+- **`$0.04`** is the SDK's estimated cost, and it follows `SHOW_COST` (below). A
+  Claude subscription is not billed per token, so its cost is hidden by default.
+
+`STATS_FOOTER=compact|full|off` sets the process default (compact). A user can
+override it for themselves with `!stats on|off|full` (saved in
+`data/prefs.json`) or the **Stats footer** dropdown on the Home tab.
+
+- `compact` — the line above, one line, always.
+- `full` — adds model round-trips and API time, and a per-model breakdown when
+  more than one model ran (`… · 3 turns · 12s api · Opus 5.5: 2.1k out · Haiku
+  5.5: 400 out`), so subagents on another model are visible.
+- `off` — no footer line at all.
+
+`SHOW_COST=api|always|never` (default `api`) decides who sees a cost:
+
+| Value | Shows a cost for |
+| --- | --- |
+| `api` (default) | API-key users only — their cost is real money |
+| `always` | everyone; a subscription shows its *notional* cost |
+| `never` | nobody |
+
+Billed (API key) and notional (subscription) costs are stored in separate
+buckets, so a user never sees a made-up figure for the other credential type.
+
+### How tokens per second is measured
+
+For every streamed API call the adapter records the first content delta and the
+last one (`message_start` → `content_block_delta`… → `message_delta`), and takes
+that call's cumulative `usage.output_tokens` from its final `message_delta`. The
+run rate is `sum(output tokens) / sum(generation seconds)` over the calls that
+are worth timing:
+
+- a call under 1 second is ignored, so a one-word answer does not read as
+  900 tok/s;
+- a call with no tokens (or no usage) is ignored;
+- thinking and tool-input deltas count as generation time, because they are
+  generated tokens.
+
+If the stream carried no usable timing at all, the fallback is
+`output tokens / (duration_api_ms / 1000)`. That number includes queueing, so it
+reads a little low — it is the only timing the provider gave us, and it is never
+invented otherwise.
+
+While Claude is writing, the status line shows the current rate
+(`is writing… 84 tok/s`). Until a call's real usage arrives it is an estimate
+from streamed text (≈ one token per 4 characters); it is labelled as an estimate
+only in the code, never in Slack. The counter never adds edits of its own: it
+rides along with the plan and answer edits that already happen, plus at most one
+status update every 2 seconds.
+
+### Cumulative usage
+
+`data/usage.json` keeps a numeric record of every run: per UTC day (the last 90
+days) and per model (all time), plus an all-time total. Each bucket stores runs,
+input/output/cache-read/cache-write tokens, billed and notional cost, measured
+generation time and the output tokens that took it (their ratio is the average
+tok/s), and counts of failed and stopped runs. Writes are atomic and `0600`,
+through the same helpers as every other store.
+
+The file contains **no prompt text, answer text or credential material** — only
+numbers, model ids and Slack user ids.
+
+```
+!stats
+```
+
+replies (only to you) with a card like:
+
+```
+*Your Claude usage*
+*Today* · 3 runs · 12.3k in · 2.1k out · 84 tok/s · $0.04
+*Last 7 days* · 21 runs · 88.1k in · 14.2k out · 79 tok/s · $0.12
+*All time* · 120 runs · 402k in · 61.4k out · 81 tok/s · $0.55
+Most used: Sonnet 5.5
+output tokens, last 7 days: ▁▂▃▄▅▆▇█
+```
+
+Stopped and failed runs are recorded too (they cost time, and sometimes money),
+which is why the run counts can exceed the number of answers you saw.
+
+With `ADMIN_SLACK_USER_IDS=U123,U456` those admins can also run `!stats all` for
+workspace-wide totals and the five users with the most tokens:
+
+```
+Workspace usage
+Today · 14 runs · … · $0.61
+Last 7 days · 96 runs · … · $4.10
+All time · 812 runs · … · $31.20
+9 users with recorded runs.
+Top users by tokens
+1. <@U123> · 4.2M
+…
+```
+
+The same numbers are on the Home tab (per user, with the 7-day sparkline and the
+footer dropdown). An unset `ADMIN_SLACK_USER_IDS` means nobody: `!stats all`
+answers *"Not allowed"*.
+
+Recording is wrapped in try/catch and logged: stats can never break a run.
+
+### Configuration
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `STATS_FOOTER` | `compact` | `compact`, `full` or `off`: the default footer for users who never picked one. |
+| `SHOW_COST` | `api` | `api` (API-key users only), `always` or `never`. |
+| `ADMIN_SLACK_USER_IDS` | unset | Comma-separated Slack user ids allowed to run `!stats all`. Unset means no admins. |
 
 ## Secrets
 
@@ -410,7 +551,8 @@ Encrypted at rest, in `data/users.json`:
   fails to decrypt.
 
 Not encrypted (not secret, but still mode `0600` inside a `0700` `data/`):
-`data/sessions.json`, `data/uids.json`, `data/dedupe.json`, `data/prefs.json`.
+`data/sessions.json`, `data/uids.json`, `data/dedupe.json`, `data/prefs.json`,
+`data/usage.json`.
 The `savedAt`/`updatedAt` timestamps in `data/users.json` are outside the sealed
 value and are not secret. The mode is checked and repaired at startup and on
 every write.
@@ -481,7 +623,10 @@ src/events.ts        provider-neutral AgentEvent types (the Slack layer's only i
 src/adapters/agentSdk.ts  Agent SDK messages -> AgentEvents (the only SDK-aware file)
 src/activity.ts      phases + action labels -> plan text and Block Kit (pure, tested)
 src/live.ts          lazy plan posting/editing, status, streaming, stop for one run
-src/home.ts          App Home view builder: credential state, model, sessions (pure)
+src/tps.ts           tokens-per-second meter over streamed generation windows (pure)
+src/stats.ts         token/cost/rate formatting, done footer, stats card, Home usage
+src/usage.ts         cumulative usage store (data/usage.json, daily + per model)
+src/home.ts          App Home view builder: credential, model, sessions, usage (pure)
 src/stream.ts        answer buffer, redaction holdback, fence-safe chunking
 src/throttle.ts      coalescing throttle with 429 retry_after handling
 src/secrets.ts       secret files: path resolution, mode/format checks, env refusal
@@ -495,8 +640,8 @@ src/privileges.ts    uid split: per-user dirs, ownership, claude-as-agent wrappe
 src/uids.ts          stable Slack user -> numeric uid allocation (data/uids.json)
 src/credentials.ts   token classification + ALLOWED_CREDENTIAL_TYPES policy
 src/models.ts        model aliases, ALLOWED_MODELS policy, --model flag, picker
-src/commands.ts      pure `!stop` / `!model` text-command parser
-src/prefs.ts         per-user model preference (data/prefs.json, atomic 0600)
+src/commands.ts      pure `!stop` / `!model` / `!stats` text-command parser
+src/prefs.ts         per-user model + stats-footer preference (data/prefs.json, 0600)
 src/errors.ts        pure error classifier (auth / usage limit / overloaded / model)
 src/dedupe.ts        duplicate-delivery guard for Slack events
 src/uploads.ts       safe attachment download/sanitizer/writer
@@ -510,11 +655,12 @@ docker/claude-as-agent  setpriv launcher that becomes AGENT_UID before exec'ing 
 - **Triggers**: `app_mention` in channels, and `message` with
   `channel_type === "im"` (plain messages and user `file_share` uploads; bot
   messages and other subtypes ignored). `message.channels` / `message.groups`
-  are subscribed only to catch `!stop` and `!model` in a channel thread; any
-  other channel message is dropped before doing work. Both text commands are
-  parsed by `parseBangCommand` (`src/commands.ts`), which matches only the whole
-  message and never starts a Claude run. `!model` replies ephemeral in the same
-  channel and thread. Thread key is `event.thread_ts ?? event.ts`.
+  are subscribed only to catch `!stop`, `!model` and `!stats` in a channel
+  thread; any other channel message is dropped before doing work. The text
+  commands are parsed by `parseBangCommand` (`src/commands.ts`), which matches
+  only the whole message and never starts a Claude run. `!model` and `!stats`
+  reply ephemeral in the same channel and thread. Thread key is
+  `event.thread_ts ?? event.ts`.
 - **Duplicates**: the same message can arrive as `app_mention` *and*
   `message.im`, and Socket Mode retries; the bot claims `channel:messageTs`
   before doing any work. Claims live 15 minutes in memory and are mirrored to
@@ -547,10 +693,17 @@ docker/claude-as-agent  setpriv launcher that becomes AGENT_UID before exec'ing 
   streamed through `chat.startStream` when Slack accepts it and through
   throttled `chat.update` otherwise, and both end with the same
   `replyChunks()` output.
+- **Stats**: the adapter measures each streamed call's generation window
+  (`src/tps.ts`) and emits an `api_call` event for the live counter; the result
+  message's `usage`/`modelUsage` becomes the neutral `AgentUsage` on `done`.
+  `src/stats.ts` formats the footer, the `!stats` card and the Home section, and
+  `src/usage.ts` persists the numbers. `src/index.ts` records a run after every
+  outcome (ok, stopped, failed), in a try/catch that can never fail the run.
 - **App Home**: `src/home.ts` builds the per-user view from the credential store,
-  `data/prefs.json` and the session store; `views.publish` is called on every
-  `app_home_opened` and after every change (Home buttons, `/claude-login`,
-  `/claude-logout`, `/claude-reset`, `/claude-model`, `!model`). Buttons identify the user
+  `data/prefs.json`, the session store and the usage store; `views.publish` is
+  called on every `app_home_opened` and after every change (Home buttons,
+  `/claude-login`, `/claude-logout`, `/claude-reset`, `/claude-model`, `!model`,
+  `!stats`, the footer dropdown). Buttons identify the user
   with `body.user.id` only, and the raw token never reaches the view builder —
   it gets the same masked preview the user sees.
 - **Errors**: every turn, thrown errors and error results alike, is classified
@@ -610,7 +763,9 @@ data/users.json      per-user credentials as v2 records (AES-256-GCM), keyed by 
 data/uids.json       Slack user id -> stable numeric uid (never reused)
 data/sessions.json   channel:threadTs:slackUserId -> Claude session id
 data/dedupe.json     recently handled channel:messageTs keys (TTL-pruned)
-data/prefs.json      slackUserId -> chosen model (not secret, mode 0600)
+data/prefs.json      slackUserId -> chosen model and stats-footer mode (not secret, 0600)
+data/usage.json      per-user token/cost usage: UTC daily buckets (90 days), per model,
+                     all time (numbers and model ids only, 0600)
 workspaces/<id>/     per-user cwd (<uid>:0 0710)
 workspaces/<id>/uploads/<messageTs>/  downloaded attachments (<uid>:0 0710, files 0600)
 agent-state/<uid>/home/    HOME (<uid>:<uid> 0700)
