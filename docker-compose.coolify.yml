@@ -1,0 +1,33 @@
+# Deployed by Coolify from the `production` branch (see .github/workflows/ci.yml).
+# Same hardening as docker-compose.yml, but state and secrets live at a fixed
+# host path so they survive redeploys. Create it once, owned by root:
+#   /srv/slack-claude-bot/secrets/{slack_bot_token,slack_app_token,encryption_keys}
+#   /srv/slack-claude-bot/{data,workspaces,agent-state}
+# Run only one copy of the bot per Slack app.
+services:
+  bot:
+    build: .
+    environment:
+      - CLAUDE_MODEL=${CLAUDE_MODEL:-}
+    volumes:
+      - /srv/slack-claude-bot/data:/app/data
+      - /srv/slack-claude-bot/workspaces:/app/workspaces
+      - /srv/slack-claude-bot/agent-state:/app/agent-state
+      - /srv/slack-claude-bot/secrets:/run/secrets:ro
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+    restart: unless-stopped
+    init: true
+    mem_limit: 2g
+    pids_limit: 512
+    user: "0:0"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - SETPCAP
+      - CHOWN
