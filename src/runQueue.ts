@@ -11,8 +11,10 @@
  *    example a user at their own cap) instead of blocking everyone behind it;
  *  - a run that is waiting on a human (an approval card or a clarifying
  *    question) is *paused*. If every slot is held by a paused run, the next
- *    waiter starts anyway (up to a hard ceiling of twice the global cap) so a
- *    forgotten approval card cannot deadlock the whole bot;
+ *    waiter starts anyway (up to a hard ceiling of twice the global cap, and
+ *    at most one slot beyond that user's own cap) so a forgotten approval card
+ *    cannot deadlock the whole bot, while one person still cannot take every
+ *    overflow slot;
  *  - queued work can be cancelled by user (logout) or by owner/thread (Stop),
  *    and the caller is told once that its run is queued.
  *
@@ -198,15 +200,26 @@ export class RunQueue {
 
   /** True when this waiter may start now (global + per-user capacity). */
   private canStart(userId: string): boolean {
+    const mine = this.active.filter((slot) => slot.userId === userId).length;
+
     if (this.active.length < this.maxRuns) {
-      const mine = this.active.filter((slot) => slot.userId === userId).length;
       return mine < this.maxPerUser;
     }
+
     // Deadlock guard: every slot is held by a run parked on a human. Admit the
-    // next waiter anyway, up to a hard ceiling, so one unanswered approval card
-    // cannot block the bot forever.
+    // next waiter anyway, up to a hard global ceiling. A per-user bound still
+    // applies, or one person could park their way into every overflow slot;
+    // when *all* of that user's own runs are paused they may take exactly one
+    // slot beyond their normal cap, so their queued work is not blocked behind
+    // their own unanswered cards.
     const allPaused = this.active.every((slot) => slot.paused);
-    return allPaused && this.active.length < this.maxRuns * 2;
+    if (!allPaused || this.active.length >= this.maxRuns * 2) return false;
+
+    const ownSlots = this.active.filter((slot) => slot.userId === userId);
+    const ownAllPaused =
+      ownSlots.length > 0 && ownSlots.every((slot) => slot.paused);
+    const perUserCeiling = ownAllPaused ? this.maxPerUser + 1 : this.maxPerUser;
+    return mine < perUserCeiling;
   }
 
   private admit(): void {
@@ -242,7 +255,11 @@ export class RunQueue {
       setPaused: (paused: boolean): void => {
         if (slot.paused === paused) return;
         slot.paused = paused;
-        if (!paused) this.admit();
+        // Both transitions change whether the deadlock guard may admit work:
+        // pausing can open overflow capacity, and resuming can close it. The
+        // first paused run used to leave queued work stuck until something
+        // else happened to call admit().
+        this.admit();
       },
     };
 

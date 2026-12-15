@@ -129,6 +129,90 @@ test("runQueue: a paused run (waiting for approval) cannot deadlock the queue", 
   await Promise.all([first, second, third]);
 });
 
+test("runQueue: pausing the last active run admits queued work immediately", async () => {
+  const queue = new RunQueue({ maxRuns: 1, maxPerUser: 1 });
+  const started: string[] = [];
+  const gates = [gate(), gate()];
+  let pauseFirst!: (paused: boolean) => void;
+
+  const first = queue.enqueue({
+    key: "a",
+    userId: "U1",
+    run: async (hooks) => {
+      pauseFirst = hooks.setPaused;
+      started.push("a");
+      await gates[0]!.promise;
+    },
+  });
+  await waitFor(() => started.includes("a"), "the first run to start");
+
+  // This waiter is queued while the only slot is active but not yet paused.
+  const second = queue.enqueue({
+    key: "b",
+    userId: "U2",
+    run: async () => {
+      started.push("b");
+      await gates[1]!.promise;
+    },
+  });
+  await waitFor(() => queue.queuedCount === 1, "the second run to be queued");
+
+  pauseFirst(true);
+  await waitFor(
+    () => started.includes("b"),
+    "the queued run to start when the only slot became paused",
+    { timeoutMs: 2_000 },
+  );
+
+  gates[0]!.open();
+  gates[1]!.open();
+  await Promise.all([first, second]);
+});
+
+test("runQueue: overflow keeps a per-user bound, with one extra slot when that user's runs are all paused", async () => {
+  const queue = new RunQueue({ maxRuns: 2, maxPerUser: 2 });
+  const started: string[] = [];
+  const gates = new Map<string, Gate>();
+  const hooksByName = new Map<string, { setPaused: (paused: boolean) => void }>();
+
+  const hold = (name: string) => async (hooks: {
+    setPaused: (paused: boolean) => void;
+  }): Promise<void> => {
+    const g = gate();
+    gates.set(name, g);
+    hooksByName.set(name, hooks);
+    started.push(name);
+    await g.promise;
+  };
+
+  const a = queue.enqueue({ key: "a", userId: "U1", run: hold("a") });
+  const b = queue.enqueue({ key: "b", userId: "U1", run: hold("b") });
+  await waitFor(() => started.length === 2, "two U1 runs to start");
+  hooksByName.get("a")!.setPaused(true);
+  hooksByName.get("b")!.setPaused(true);
+  await waitFor(() => queue.pausedCount === 2, "both U1 runs to pause");
+
+  // U1 is at its cap with every own run paused: exactly one extra slot starts.
+  const c = queue.enqueue({ key: "c", userId: "U1", run: hold("c") });
+  await waitFor(() => started.includes("c"), "one extra U1 run to start in overflow");
+  hooksByName.get("c")!.setPaused(true);
+  await waitFor(() => queue.pausedCount === 3, "the extra run to pause");
+
+  // A fourth U1 run must not take the remaining overflow slot: that is how one
+  // person used to occupy every extra slot.
+  const d = queue.enqueue({ key: "d", userId: "U1", run: hold("d") });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(started.includes("d"), false, "the per-user overflow bound holds");
+  assert.equal(queue.queuedCount, 1);
+
+  // Releasing one paused run lets the queued one proceed: not stuck forever.
+  gates.get("a")!.open();
+  await waitFor(() => started.includes("d"), "the queued run to start after a slot frees");
+
+  for (const name of ["b", "c", "d"]) gates.get(name)!.open();
+  await Promise.all([a, b, c, d]);
+});
+
 test("runQueue: queued work can be cancelled by user, key or all", async () => {
   const queue = new RunQueue({ maxRuns: 1, maxPerUser: 10 });
   const blocker = gate();
