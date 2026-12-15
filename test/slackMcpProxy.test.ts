@@ -29,6 +29,7 @@ import {
 } from "../src/slackMcpProxy.ts";
 import type { SlackTokenBundle } from "../src/slackUserTokens.ts";
 import { MAX_TOOL_CHARS } from "../src/slackText.ts";
+import { validateBlocks } from "../src/blockLimits.ts";
 import { waitFor } from "./helpers.ts";
 import { startFakeSlackMcp, type FakeMcpTool } from "./fakeSlack.ts";
 
@@ -308,6 +309,8 @@ test("proxy: a write posts an approval card with the full arguments and waits", 
     });
     await waitFor(() => harness.slack.calls.postMessage.length === 1, "the approval card");
     const card = harness.slack.calls.postMessage[0]!;
+    // The card fits Slack's Block Kit limits.
+    assert.deepEqual(validateBlocks(card.blocks), []);
     // The exact arguments are visible, and there is no always-allow button.
     const rendered = JSON.stringify(card.blocks);
     assert.match(rendered, /hello from the test/);
