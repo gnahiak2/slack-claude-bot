@@ -12,15 +12,17 @@
  * module is called (see src/index.ts).
  */
 
-import { mkdtemp, rm } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 
-import { buildClassifierEnv } from "./agent.js";
+import { buildAgentEnv } from "./agent.js";
 import { classifyToken, isCredentialTypeAllowed, type CredentialType } from "./credentials.js";
+import {
+  AGENT_WRAPPER,
+  type AgentDirs,
+  agentSandboxAvailable,
+  runningAsRoot,
+} from "./privileges.js";
 
 export const AUTO_USER_MIN_INTERVAL_MS = 60_000;
 export const AUTO_CHANNEL_MIN_INTERVAL_MS = 30_000;
@@ -79,6 +81,8 @@ export type AutoClassifier = (input: {
   credentialKind: "oauth_token" | "api_key";
   model: string;
   text: string;
+  /** The author's own sandboxed paths and uid. */
+  agent: AgentDirs;
 }) => Promise<boolean>;
 
 const CLASSIFIER_SYSTEM =
@@ -92,8 +96,42 @@ export function classifierPrompt(text: string): string {
   return `<message>\n${text.slice(0, 4000)}\n</message>\n\nAnswer with exactly one word: YES or NO.`;
 }
 
+/** The process facts the classifier needs; injectable so tests can force each case. */
+export interface ClassifierSandbox {
+  runningAsRoot: () => boolean;
+  available: () => boolean;
+}
+
+const DEFAULT_SANDBOX: ClassifierSandbox = {
+  runningAsRoot,
+  available: agentSandboxAvailable,
+};
+
 /**
- * Agent SDK options for the classifier: **no tools at all**.
+ * The executable the classifier must run under.
+ *
+ * Inside the container the bot is root, so it must use the same
+ * `claude-as-agent` wrapper as every normal run: the CLI then runs as the
+ * message author's uid with no capabilities, not as root with the credential
+ * store and `/run/secrets` in reach. If the wrapper is missing while we are
+ * root, refuse instead of falling back to a root child process (fail closed).
+ * On a workstation the bot is not root and no privilege drop is needed.
+ */
+export function classifierExecutable(
+  sandbox: ClassifierSandbox = DEFAULT_SANDBOX,
+): string | null {
+  const available = sandbox.available();
+  if (sandbox.runningAsRoot() && !available) {
+    throw new Error(
+      "the agent sandbox is unavailable in the container; refusing to run the classifier as root",
+    );
+  }
+  return available ? AGENT_WRAPPER : null;
+}
+
+/**
+ * Agent SDK options for the classifier: **no tools at all**, but the same
+ * per-user sandbox and private state as a normal run.
  *
  * The classifier used to call the Messages API directly with the user's
  * subscription token, which that token's terms do not permit for third-party
@@ -103,18 +141,23 @@ export function classifierPrompt(text: string): string {
  *  - `tools: []` and `allowedTools: []`: no built-in tool is offered;
  *  - `settingSources: []`: no settings, hooks or MCP config from disk;
  *  - `mcpServers` omitted and `strictMcpConfig: true`: nothing to connect;
- *  - `maxTurns: 1`: one question, one answer.
+ *  - `maxTurns: 1`: one question, one answer;
+ *  - `env` and `cwd` come from the author's AgentDirs, and the wrapper drops
+ *    to that user's uid, so the classifier cannot read another user's files,
+ *    the encrypted credential store or `/run/secrets`.
  */
 export function classifierQueryOptions(args: {
   token: string;
   model: string;
-  cwd: string;
+  agent: AgentDirs;
   abortController?: AbortController;
+  sandbox?: ClassifierSandbox;
 }): Options {
+  const executable = classifierExecutable(args.sandbox);
   return {
     model: args.model,
-    cwd: args.cwd,
-    env: buildClassifierEnv(args.token, args.cwd),
+    cwd: args.agent.workspaceDir,
+    env: buildAgentEnv(args.token, args.agent),
     systemPrompt: CLASSIFIER_SYSTEM,
     tools: [],
     allowedTools: [],
@@ -122,6 +165,7 @@ export function classifierQueryOptions(args: {
     strictMcpConfig: true,
     maxTurns: 1,
     includePartialMessages: false,
+    ...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
     ...(args.abortController ? { abortController: args.abortController } : {}),
   };
 }
@@ -143,19 +187,23 @@ export type ClassifierRunner = (input: {
   token: string;
   model: string;
   text: string;
+  agent: AgentDirs;
   timeoutMs: number;
 }) => Promise<string>;
 
 /**
  * Run the classifier through the Agent SDK with no tools and return its text.
- * A private temp dir is its HOME/config dir; it is removed afterwards.
+ *
+ * It uses the author's own workspace, HOME, CLAUDE_CONFIG_DIR and TMPDIR, which
+ * have already been prepared by `ensureAgentDirs` (as that uid, never by root
+ * walking the tree). No temporary directory is created or deleted by root
+ * inside an agent-controlled directory.
  */
 export function createAgentSdkClassifierRunner(
   deps: { queryFn?: ClassifierQueryFn } = {},
 ): ClassifierRunner {
   const queryFn = deps.queryFn ?? defaultClassifierQuery;
-  return async ({ token, model, text, timeoutMs }) => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "claude-classify-"));
+  return async ({ token, model, text, agent, timeoutMs }) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
@@ -165,7 +213,7 @@ export function createAgentSdkClassifierRunner(
         options: classifierQueryOptions({
           token,
           model,
-          cwd: dir,
+          agent,
           abortController: controller,
         }),
       });
@@ -178,7 +226,6 @@ export function createAgentSdkClassifierRunner(
       return answer;
     } finally {
       clearTimeout(timer);
-      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
   };
 }
@@ -204,9 +251,9 @@ export function createAutoClassifier(
   const runner =
     options.runner ?? createAgentSdkClassifierRunner({ queryFn: options.queryFn });
 
-  return async ({ token, text }) => {
+  return async ({ token, text, agent }) => {
     try {
-      const answer = await runner({ token, model, text, timeoutMs });
+      const answer = await runner({ token, model, text, agent, timeoutMs });
       return /^yes\b/.test(answer.trim().toLowerCase());
     } catch {
       return false;
@@ -216,6 +263,12 @@ export function createAutoClassifier(
 
 export interface AutoAnswerDeps {
   getToken: (userId: string) => Promise<string | null>;
+  /**
+   * Ensure and return the author's own sandboxed dirs. This runs
+   * `ensureAgentDirs`, which performs any creation as that user's uid. A
+   * failure (including an unavailable sandbox in the container) means silence.
+   */
+  getAgent: (userId: string) => Promise<AgentDirs | null>;
   allowedCredentialTypes: Set<CredentialType>;
   classifier: AutoClassifier;
   limiter: AutoRateLimiter;
@@ -224,8 +277,8 @@ export interface AutoAnswerDeps {
 
 /**
  * Fail-closed auto-answer decision for one message author. The author id is
- * the only identity used to fetch a credential; there is no parameter for
- * another user's token.
+ * the only identity used to fetch a credential and the dirs; there is no
+ * parameter for another user's token or workspace.
  */
 export function createAutoAnswerer(deps: AutoAnswerDeps): (args: {
   userId: string;
@@ -245,12 +298,22 @@ export function createAutoAnswerer(deps: AutoAnswerDeps): (args: {
     if (!kind) return false;
     if (!isCredentialTypeAllowed(kind, deps.allowedCredentialTypes)) return false;
     if (!deps.limiter.tryConsume(channel, userId)) return false;
+
+    let agent: AgentDirs | null = null;
+    try {
+      agent = await deps.getAgent(userId);
+    } catch {
+      agent = null;
+    }
+    if (!agent) return false;
+
     try {
       return await deps.classifier({
         token,
         credentialKind: kind,
         model: DEFAULT_CLASSIFIER_MODEL,
         text,
+        agent,
       });
     } catch {
       return false;

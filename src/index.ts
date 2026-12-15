@@ -1,4 +1,4 @@
-import { App, LogLevel } from "@slack/bolt";
+import { App } from "@slack/bolt";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
@@ -11,31 +11,17 @@ import {
   type ApprovalChoice,
 } from "./approvals.js";
 import { BudgetStore } from "./budget.js";
-import {
-  ChannelConfigStore,
-  parseInstructionsEditors,
-} from "./channelConfig.js";
+import { ChannelConfigStore } from "./channelConfig.js";
 import { CommandRuntime } from "./commandRuntime.js";
 import { parseBangCommand, stripMention } from "./commands.js";
 import { ConnectorPermissionStore } from "./connectorPermissions.js";
 import { ConnectorStore } from "./connectors.js";
-import { parseAllowedCredentialTypes } from "./credentials.js";
+import { parseRuntimeConfig } from "./config.js";
 import { DedupeStore } from "./dedupe.js";
 import { registerHomeActions } from "./homeActions.js";
-import {
-  parseTimeoutMinutes,
-  DEFAULT_INTERACTIVE_TIMEOUT_MS,
-  DEFAULT_SCHEDULED_TIMEOUT_MS,
-} from "./deadline.js";
 import { KnowledgeStore, resetKnowledgeSnapshots } from "./knowledge.js";
 import { registerKeyRing } from "./keys.js";
-import {
-  RunRegistry,
-  StatusSetter,
-  STOP_ACTION_ID,
-  parseActivitySteps,
-  parseBooleanFlag,
-} from "./live.js";
+import { RunRegistry, StatusSetter, STOP_ACTION_ID } from "./live.js";
 import {
   installUnhandledRejectionHandler,
   log,
@@ -43,14 +29,8 @@ import {
   makeBoltLogger,
 } from "./logging.js";
 import { QueuedNoticeTracker } from "./queuedNotice.js";
-import {
-  DEFAULT_MAX_CONCURRENT_RUNS,
-  DEFAULT_MAX_CONCURRENT_RUNS_PER_USER,
-  RunQueue,
-  parseConcurrency,
-} from "./runQueue.js";
+import { RunQueue } from "./runQueue.js";
 import { MemoryStore } from "./memory.js";
-import { buildModelPolicy } from "./models.js";
 import { registerModalHandlers } from "./modalHandlers.js";
 import {
   AutoRateLimiter,
@@ -77,22 +57,14 @@ import {
 import { Scheduler, ScheduleStore } from "./schedules.js";
 import { loadRuntimeSecrets } from "./secrets.js";
 import { SerialQueue } from "./serialQueue.js";
-import { parseShutdownWaitMs, shutdownRuntime } from "./shutdown.js";
+import { shutdownRuntime } from "./shutdown.js";
 import { registerAllowedUserGate } from "./slackGate.js";
 import { registerSlashCommands } from "./slashCommands.js";
 import { postInThread } from "./slackNotify.js";
-import {
-  parseFooterMode,
-  parseShowCostMode,
-  parseUserIdList,
-} from "./stats.js";
 import { SessionStore, UserStore, isSafeSlackId } from "./store.js";
 import { UsageStore } from "./usage.js";
 import type { SlackFileLike } from "./uploads.js";
 import { UidStore } from "./uids.js";
-
-const DATA_DIR = path.resolve(process.env.DATA_DIR ?? "data");
-const WORKSPACES_DIR = path.resolve(process.env.WORKSPACES_DIR ?? "workspaces");
 
 const FILES = {
   users: "users.json",
@@ -112,23 +84,13 @@ const FILES = {
 
 installUnhandledRejectionHandler();
 
-function parseLogLevel(raw: string | undefined): LogLevel {
-  switch ((raw ?? "").trim().toLowerCase()) {
-    case "error":
-      return LogLevel.ERROR;
-    case "warn":
-      return LogLevel.WARN;
-    case "debug":
-      return LogLevel.DEBUG;
-    default:
-      return LogLevel.INFO;
-  }
-}
-
-async function migrateExistingWorkspaces(store: UidStore): Promise<void> {
+async function migrateExistingWorkspaces(
+  store: UidStore,
+  workspacesDir: string,
+): Promise<void> {
   let entries = [];
   try {
-    entries = await fs.readdir(WORKSPACES_DIR, { withFileTypes: true });
+    entries = await fs.readdir(workspacesDir, { withFileTypes: true });
   } catch {
     return;
   }
@@ -139,7 +101,7 @@ async function migrateExistingWorkspaces(store: UidStore): Promise<void> {
     await ensureAgentDirs({
       slackUserId: entry.name,
       uid,
-      workspaceDir: path.join(WORKSPACES_DIR, entry.name),
+      workspaceDir: path.join(workspacesDir, entry.name),
       log,
     }).catch((err: unknown) => {
       log(`could not migrate workspace ${entry.name}: ${publicErrorText(err)}`);
@@ -148,10 +110,28 @@ async function migrateExistingWorkspaces(store: UidStore): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const modelPolicy = buildModelPolicy({
-    allowedModels: process.env.ALLOWED_MODELS,
-    defaultModel: process.env.CLAUDE_MODEL,
-  });
+  const {
+    dataDir,
+    workspacesDir,
+    modelPolicy,
+    allowedUsers,
+    allowedCredentialTypes,
+    adminUsers,
+    statsFooterMode,
+    channelInstructionsEditors,
+    showCostMode,
+    logLevel,
+    activitySteps,
+    streamResponses,
+    nativeStreaming,
+    schedulesEnabled,
+    interactiveTimeoutMs,
+    scheduledTimeoutMs,
+    maxConcurrentRuns,
+    maxConcurrentRunsPerUser,
+    autoClassifierModel,
+    shutdownWaitMs,
+  } = parseRuntimeConfig(process.env);
 
   const secrets = await loadRuntimeSecrets({ log });
   const slackBotToken = secrets.slackBotToken;
@@ -166,20 +146,9 @@ async function main(): Promise<void> {
       : "secrets: Slack tokens and master keys read from secret files",
   );
 
-  const allowedUsers = parseUserIdList(process.env.ALLOWED_SLACK_USER_IDS);
-  const allowedCredentialTypes = parseAllowedCredentialTypes(
-    process.env.ALLOWED_CREDENTIAL_TYPES,
-  );
-  const adminUsers = parseUserIdList(process.env.ADMIN_SLACK_USER_IDS);
-  const statsFooterMode = parseFooterMode(process.env.STATS_FOOTER);
-  const channelInstructionsEditors = parseInstructionsEditors(
-    process.env.CHANNEL_INSTRUCTIONS_EDITORS,
-  );
-  const showCostMode = parseShowCostMode(process.env.SHOW_COST);
-
   const agentPaths = await prepareRuntimeDirs({
-    dataDir: DATA_DIR,
-    workspacesDir: WORKSPACES_DIR,
+    dataDir,
+    workspacesDir,
     log,
   });
   const staleKnowledge = await resetKnowledgeSnapshots(agentPaths.stateDir).catch(
@@ -192,10 +161,10 @@ async function main(): Promise<void> {
     log(`knowledge: cleared ${staleKnowledge} stale root-owned snapshot tree(s) from a previous run`);
   }
 
-  const file = (name: string): string => path.join(DATA_DIR, name);
+  const file = (name: string): string => path.join(dataDir, name);
   const uids = new UidStore(file(FILES.uids));
   await uids.init();
-  await migrateExistingWorkspaces(uids);
+  await migrateExistingWorkspaces(uids, workspacesDir);
 
   const users = new UserStore(file(FILES.users), secrets.keys, { log });
   const sessions = new SessionStore(file(FILES.sessions));
@@ -208,7 +177,7 @@ async function main(): Promise<void> {
   const channels = new ChannelConfigStore(file(FILES.channels), secrets.keys, { log });
   const connectors = new ConnectorStore(file(FILES.connectors), secrets.keys, { log });
   const connectorPermissions = new ConnectorPermissionStore(file(FILES.connectorPermissions));
-  const knowledge = new KnowledgeStore(file(FILES.knowledge), path.join(DATA_DIR, "knowledge"), {
+  const knowledge = new KnowledgeStore(file(FILES.knowledge), path.join(dataDir, "knowledge"), {
     log,
   });
   const replies = new ReplyRegistry();
@@ -248,7 +217,6 @@ async function main(): Promise<void> {
       })`,
   );
 
-  const logLevel = parseLogLevel(process.env.LOG_LEVEL);
   const app = new App({
     token: slackBotToken,
     appToken: slackAppToken,
@@ -258,25 +226,10 @@ async function main(): Promise<void> {
   });
   const client = app.client;
 
-  const activitySteps = parseActivitySteps(process.env.ACTIVITY_STEPS);
-  const streamResponses = parseBooleanFlag(process.env.STREAM_RESPONSES, true);
-  const nativeStreaming = parseBooleanFlag(process.env.STREAM_NATIVE, true);
-  const schedulesEnabled = parseBooleanFlag(process.env.SCHEDULES_ENABLED, true);
-  const interactiveTimeoutMs = parseTimeoutMinutes(
-    process.env.INTERACTIVE_RUN_TIMEOUT_MINUTES,
-    DEFAULT_INTERACTIVE_TIMEOUT_MS,
-  );
-  const scheduledTimeoutMs = parseTimeoutMinutes(
-    process.env.SCHEDULED_RUN_TIMEOUT_MINUTES,
-    DEFAULT_SCHEDULED_TIMEOUT_MS,
-  );
   const runs = new RunRegistry();
   const runQueue = new RunQueue({
-    maxRuns: parseConcurrency(process.env.MAX_CONCURRENT_RUNS, DEFAULT_MAX_CONCURRENT_RUNS),
-    maxPerUser: parseConcurrency(
-      process.env.MAX_CONCURRENT_RUNS_PER_USER,
-      DEFAULT_MAX_CONCURRENT_RUNS_PER_USER,
-    ),
+    maxRuns: maxConcurrentRuns,
+    maxPerUser: maxConcurrentRunsPerUser,
     log,
   });
   const status = new StatusSetter(client, log);
@@ -344,7 +297,7 @@ async function main(): Promise<void> {
     nativeStreaming,
     schedulesEnabled,
     slackBotToken,
-    workspacesDir: WORKSPACES_DIR,
+    workspacesDir,
     log,
     botIdentity,
     onSchedulesChanged: () => scheduler?.refresh(),
@@ -384,7 +337,7 @@ async function main(): Promise<void> {
     statsFooterMode,
     showCostMode,
     slackBotToken,
-    workspacesDir: WORKSPACES_DIR,
+    workspacesDir,
     log,
     botIdentity,
     schedulerRefresh: () => scheduler?.refresh(),
@@ -418,8 +371,21 @@ async function main(): Promise<void> {
 
   const autoAnswerer = createAutoAnswerer({
     getToken: (userId) => users.getToken(userId),
+    // The classifier runs as the message author's own uid with that user's
+    // private state/tmp dirs, exactly like a normal run. ensureAgentDirs does
+    // any creation through the per-user helper, never by root walking the tree.
+    getAgent: async (userId) => {
+      if (!isSafeSlackId(userId)) return null;
+      const uid = await uids.uidFor(userId);
+      return ensureAgentDirs({
+        slackUserId: userId,
+        uid,
+        workspaceDir: path.join(workspacesDir, userId),
+        log,
+      });
+    },
     allowedCredentialTypes,
-    classifier: createAutoClassifier({ model: process.env.AUTO_CLASSIFIER_MODEL }),
+    classifier: createAutoClassifier({ model: autoClassifierModel }),
     limiter: new AutoRateLimiter(),
     log,
   });
@@ -830,7 +796,7 @@ async function main(): Promise<void> {
   log(
     `ready (model=${modelPolicy.defaultModel}, models=${modelPolicy.allowed.length}, allowedUsers=${
       allowedUsers.size === 0 ? "all" : allowedUsers.size
-    }, credentials=${[...allowedCredentialTypes].join(",")}, activitySteps=${activitySteps}, stream=${streamResponses ? "on" : "off"}, nativeStream=${nativeStreaming ? "auto" : "off"}, statsFooter=${statsFooterMode}, showCost=${showCostMode}, admins=${adminUsers.size}, schedules=${schedulesEnabled ? "on" : "off"}, data=${DATA_DIR}, workspaces=${WORKSPACES_DIR})`,
+    }, credentials=${[...allowedCredentialTypes].join(",")}, activitySteps=${activitySteps}, stream=${streamResponses ? "on" : "off"}, nativeStream=${nativeStreaming ? "auto" : "off"}, statsFooter=${statsFooterMode}, showCost=${showCostMode}, admins=${adminUsers.size}, schedules=${schedulesEnabled ? "on" : "off"}, data=${dataDir}, workspaces=${workspacesDir})`,
   );
 
   let shuttingDown = false;
@@ -846,7 +812,7 @@ async function main(): Promise<void> {
         approvals,
         runs,
         scheduler,
-        waitMs: parseShutdownWaitMs(process.env.SHUTDOWN_WAIT_MS),
+        waitMs: shutdownWaitMs,
         stopApp: async () => {
           await app.stop();
         },

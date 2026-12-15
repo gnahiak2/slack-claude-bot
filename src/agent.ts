@@ -9,8 +9,6 @@ import type {
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 
-import path from "node:path";
-
 import { type EffortLevel, shouldRetryWithoutEffort } from "./effort.js";
 
 import { AgentSdkEventAdapter, usageFromResult } from "./adapters/agentSdk.js";
@@ -235,8 +233,7 @@ const BASE_ENV_KEYS = [
  * HOME, USER, TMPDIR and CLAUDE_CONFIG_DIR are pinned to this user's own
  * directories, and AGENT_UID tells the setpriv wrapper which uid to become.
  * Nothing here is inherited from another user's run.
- */
-export function buildAgentEnv(
+ */export function buildAgentEnv(
   token: string,
   dirs: AgentDirs,
 ): Record<string, string> {
@@ -275,34 +272,6 @@ export function buildAgentEnv(
     throw new Error("Unsupported credential format");
   }
 
-  return env;
-}
-
-
-/**
- * Minimal environment for the auto-participation classifier.
- *
- * The classifier runs through the Agent SDK with no tools, so it needs only the
- * user's credential, a private HOME/config dir it can create and the base
- * process variables. It never sees the Slack tokens or the master keys, and it
- * runs as the bot (not through the per-uid wrapper) because no tool can run.
- */
-export function buildClassifierEnv(
-  token: string,
-  dir: string,
-): Record<string, string> {
-  const env = buildAgentEnv(token, {
-    slackUserId: "classifier",
-    uid: 0,
-    workspaceDir: dir,
-    uploadsDir: dir,
-    stateDir: dir,
-    homeDir: dir,
-    configDir: path.join(dir, ".claude"),
-    tmpDir: dir,
-  });
-  env.USER = "classifier";
-  env.LOGNAME = "classifier";
   return env;
 }
 

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stub for the bundled Claude CLI, mounted over the real binary only by the
+# classifier container test. It records the uid, groups and capabilities it was
+# started with; the wrapper must have dropped root and every capability.
+umask 022
+{
+    echo "uid=$(id -u)"
+    echo "gid=$(id -g)"
+    echo "groups=$(id -G)"
+    grep -E '^(CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs|Groups):' /proc/self/status
+} > /tmp/classifier-observation.txt
+chmod 0644 /tmp/classifier-observation.txt
+exit 0

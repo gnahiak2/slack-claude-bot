@@ -5,14 +5,28 @@ import {
   AUTO_CHANNEL_MAX_PER_WINDOW,
   AUTO_USER_MAX_PER_WINDOW,
   AutoRateLimiter,
+  classifierExecutable,
+  classifierQueryOptions,
   createAutoAnswerer,
   createAutoClassifier,
   isParticipatableMessage,
   participationDecision,
 } from "../src/participation.ts";
+import type { AgentDirs } from "../src/privileges.ts";
 
 const API = "sk-ant-api03-classifier-test-token";
 const OAUTH = "sk-ant-oat01-classifier-test-token";
+
+const AGENT: AgentDirs = {
+  slackUserId: "U1",
+  uid: 20123,
+  workspaceDir: "/app/workspaces/U1",
+  uploadsDir: "/app/workspaces/U1/uploads",
+  stateDir: "/app/agent-state",
+  homeDir: "/app/agent-state/20123/home",
+  configDir: "/app/agent-state/20123/claude",
+  tmpDir: "/app/agent-state/20123/tmp",
+};
 
 test("participation decision: mention is default, thread replies require Claude replied, auto classifies top-level", () => {
   assert.equal(
@@ -123,11 +137,13 @@ test("auto answerer: fail closed on missing/disallowed credentials, uses the aut
       seenUser = userId;
       return userId === "U1" ? API : null;
     },
+    getAgent: async () => AGENT,
     allowedCredentialTypes: new Set(["api"]),
-    classifier: async ({ token, credentialKind, text }) => {
+    classifier: async ({ token, credentialKind, text, agent }) => {
       classifyCalls += 1;
       assert.equal(token, API);
       assert.equal(credentialKind, "api_key");
+      assert.equal(agent, AGENT, "the classifier uses the author's own dirs");
       assert.match(text, /hello/);
       return true;
     },
@@ -146,6 +162,7 @@ test("auto answerer: fail closed on missing/disallowed credentials, uses the aut
   let calls = 0;
   const oauthOnly = createAutoAnswerer({
     getToken: async () => API,
+    getAgent: async () => AGENT,
     allowedCredentialTypes: new Set(["oauth"]),
     classifier: async () => {
       calls += 1;
@@ -159,6 +176,7 @@ test("auto answerer: fail closed on missing/disallowed credentials, uses the aut
   // Classifier errors are silence, never a message.
   const throwing = createAutoAnswerer({
     getToken: async () => API,
+    getAgent: async () => AGENT,
     allowedCredentialTypes: new Set(["api"]),
     classifier: async () => {
       throw new Error("network down");
@@ -166,6 +184,23 @@ test("auto answerer: fail closed on missing/disallowed credentials, uses the aut
     limiter: new AutoRateLimiter(),
   });
   assert.equal(await throwing({ userId: "U1", channel: "C1", text: "hi" }), false);
+
+  // No sandboxed dirs (or unavailable sandbox) is silence: no classifier call.
+  let dirCalls = 0;
+  const noDirs = createAutoAnswerer({
+    getToken: async () => API,
+    getAgent: async () => {
+      dirCalls += 1;
+      return null;
+    },
+    allowedCredentialTypes: new Set(["api"]),
+    classifier: async () => {
+      throw new Error("must not run");
+    },
+    limiter: new AutoRateLimiter(),
+  });
+  assert.equal(await noDirs({ userId: "U1", channel: "C1", text: "hi" }), false);
+  assert.equal(dirCalls, 1);
 });
 
 test("classifier: runs through the Agent SDK with no tools and parses YES/NO safely", async () => {
@@ -191,12 +226,14 @@ test("classifier: runs through the Agent SDK with no tools and parses YES/NO saf
       credentialKind: "api_key",
       model: "ignored",
       text: "anyone know why the build fails?",
+      agent: AGENT,
     }),
     true,
   );
   assert.equal(seen.length, 1);
   const options = seen[0]!.options as {
     model?: string;
+    cwd?: string;
     tools?: string[];
     allowedTools?: string[];
     settingSources?: string[];
@@ -204,8 +241,10 @@ test("classifier: runs through the Agent SDK with no tools and parses YES/NO saf
     mcpServers?: unknown;
     systemPrompt?: string;
     env?: Record<string, string>;
+    pathToClaudeCodeExecutable?: string;
   };
   assert.equal(options.model, "claude-haiku-5-5");
+  assert.equal(options.cwd, AGENT.workspaceDir, "cwd is the author's workspace");
   // No tools at all: the classifier cannot read files, run commands or post.
   assert.deepEqual(options.tools, []);
   assert.deepEqual(options.allowedTools, []);
@@ -217,6 +256,11 @@ test("classifier: runs through the Agent SDK with no tools and parses YES/NO saf
   // carries the message as untrusted data.
   assert.equal(options.env?.ANTHROPIC_API_KEY, API);
   assert.equal(options.env?.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  assert.equal(options.env?.HOME, AGENT.homeDir);
+  assert.equal(options.env?.TMPDIR, AGENT.tmpDir);
+  assert.equal(options.env?.CLAUDE_CONFIG_DIR, AGENT.configDir);
+  assert.equal(options.env?.AGENT_UID, String(AGENT.uid));
+  assert.equal(options.pathToClaudeCodeExecutable, undefined, "local dev needs no wrapper");
   assert.match(seen[0]!.prompt, /<message>/);
 
   assert.equal(
@@ -225,6 +269,7 @@ test("classifier: runs through the Agent SDK with no tools and parses YES/NO saf
       credentialKind: "oauth_token",
       model: "x",
       text: "lunch?",
+      agent: AGENT,
     }),
     false,
   );
@@ -242,6 +287,7 @@ test("classifier: runs through the Agent SDK with no tools and parses YES/NO saf
       credentialKind: "api_key",
       model: "x",
       text: "question?",
+      agent: AGENT,
     }),
     false,
   );
@@ -251,8 +297,48 @@ test("classifier: runs through the Agent SDK with no tools and parses YES/NO saf
       credentialKind: "api_key",
       model: "x",
       text: "question?",
+      agent: AGENT,
     }),
     false,
+  );
+});
+
+test("classifier: uses the claude-as-agent wrapper as the author's uid, and fails closed without it", () => {
+  const sandboxed = { runningAsRoot: () => true, available: () => true };
+  const options = classifierQueryOptions({
+    token: API,
+    model: "claude-haiku-5-5",
+    agent: AGENT,
+    sandbox: sandboxed,
+  });
+  assert.equal(options.pathToClaudeCodeExecutable, "/usr/local/bin/claude-as-agent");
+  assert.equal(options.env?.AGENT_UID, String(AGENT.uid));
+  assert.equal(options.env?.HOME, AGENT.homeDir);
+  assert.equal(options.env?.TMPDIR, AGENT.tmpDir);
+  assert.deepEqual(options.tools, []);
+  assert.deepEqual(options.settingSources, []);
+
+  // Root in the container, wrapper missing: never spawn a root CLI.
+  assert.throws(
+    () =>
+      classifierQueryOptions({
+        token: API,
+        model: "claude-haiku-5-5",
+        agent: AGENT,
+        sandbox: { runningAsRoot: () => true, available: () => false },
+      }),
+    /sandbox is unavailable/,
+  );
+  assert.throws(
+    () =>
+      classifierExecutable({ runningAsRoot: () => true, available: () => false }),
+    /refusing to run the classifier as root/,
+  );
+
+  // Local development (not root): no wrapper, same as a normal run.
+  assert.equal(
+    classifierExecutable({ runningAsRoot: () => false, available: () => false }),
+    null,
   );
 });
 

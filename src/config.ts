@@ -1,0 +1,138 @@
+/**
+ * Startup configuration from the environment.
+ *
+ * Every setting is optional and an empty string means "use the default", the
+ * same as a variable that is unset. Docker Compose files pass optional values
+ * through as `${VAR:-}`, so this is what an operator who leaves a field empty
+ * gets. Keeping the parsing here (instead of scattered through index.ts) makes
+ * that rule testable for every variable, including the path overrides.
+ *
+ * Security-sensitive defaults stay strict: an empty ALLOWED_SLACK_USER_IDS or
+ * ADMIN_SLACK_USER_IDS means "no filter" / "nobody", never "everyone", and an
+ * empty ALLOWED_CREDENTIAL_TYPES means both credential shapes (the documented
+ * default), not a wider one.
+ */
+
+import path from "node:path";
+
+import { LogLevel } from "@slack/bolt";
+
+import {
+  parseInstructionsEditors,
+  type InstructionsEditors,
+} from "./channelConfig.js";
+import { parseAllowedCredentialTypes, type CredentialType } from "./credentials.js";
+import {
+  DEFAULT_INTERACTIVE_TIMEOUT_MS,
+  DEFAULT_SCHEDULED_TIMEOUT_MS,
+  parseTimeoutMinutes,
+} from "./deadline.js";
+import {
+  DEFAULT_MAX_CONCURRENT_RUNS,
+  DEFAULT_MAX_CONCURRENT_RUNS_PER_USER,
+  parseConcurrency,
+} from "./runQueue.js";
+import { buildModelPolicy, type ModelPolicy } from "./models.js";
+import { parseShutdownWaitMs } from "./shutdown.js";
+import {
+  parseFooterMode,
+  parseShowCostMode,
+  parseUserIdList,
+  type FooterMode,
+  type ShowCostMode,
+} from "./stats.js";
+import { parseActivitySteps, parseBooleanFlag } from "./live.js";
+
+export interface RuntimeConfig {
+  /** Resolved DATA_DIR (default `data` relative to the working directory). */
+  dataDir: string;
+  /** Resolved WORKSPACES_DIR. */
+  workspacesDir: string;
+  modelPolicy: ModelPolicy;
+  allowedUsers: Set<string>;
+  allowedCredentialTypes: Set<CredentialType>;
+  adminUsers: Set<string>;
+  statsFooterMode: FooterMode;
+  channelInstructionsEditors: InstructionsEditors;
+  showCostMode: ShowCostMode;
+  logLevel: LogLevel;
+  activitySteps: number;
+  streamResponses: boolean;
+  nativeStreaming: boolean;
+  schedulesEnabled: boolean;
+  interactiveTimeoutMs: number;
+  scheduledTimeoutMs: number;
+  maxConcurrentRuns: number;
+  maxConcurrentRunsPerUser: number;
+  /** Trimmed override, or undefined when unset/empty (the classifier default). */
+  autoClassifierModel: string | undefined;
+  shutdownWaitMs: number;
+}
+
+/** Resolve a directory setting; empty and whitespace mean the default. */
+export function parseDirectory(raw: string | undefined, fallback: string): string {
+  const value = (raw ?? "").trim();
+  return path.resolve(value.length > 0 ? value : fallback);
+}
+
+/** `LOG_LEVEL`, with an unknown or empty value falling back to info. */
+export function parseLogLevel(raw: string | undefined): LogLevel {
+  switch ((raw ?? "").trim().toLowerCase()) {
+    case "error":
+      return LogLevel.ERROR;
+    case "warn":
+      return LogLevel.WARN;
+    case "debug":
+      return LogLevel.DEBUG;
+    default:
+      return LogLevel.INFO;
+  }
+}
+
+/** Parse the whole startup configuration. Throws on invalid model settings. */
+export function parseRuntimeConfig(
+  env: Record<string, string | undefined> = process.env,
+): RuntimeConfig {
+  const autoClassifierModel = (env.AUTO_CLASSIFIER_MODEL ?? "").trim();
+
+  return {
+    dataDir: parseDirectory(env.DATA_DIR, "data"),
+    workspacesDir: parseDirectory(env.WORKSPACES_DIR, "workspaces"),
+    modelPolicy: buildModelPolicy({
+      allowedModels: env.ALLOWED_MODELS,
+      defaultModel: env.CLAUDE_MODEL,
+    }),
+    allowedUsers: parseUserIdList(env.ALLOWED_SLACK_USER_IDS),
+    allowedCredentialTypes: parseAllowedCredentialTypes(env.ALLOWED_CREDENTIAL_TYPES),
+    adminUsers: parseUserIdList(env.ADMIN_SLACK_USER_IDS),
+    statsFooterMode: parseFooterMode(env.STATS_FOOTER),
+    channelInstructionsEditors: parseInstructionsEditors(
+      env.CHANNEL_INSTRUCTIONS_EDITORS,
+    ),
+    showCostMode: parseShowCostMode(env.SHOW_COST),
+    logLevel: parseLogLevel(env.LOG_LEVEL),
+    activitySteps: parseActivitySteps(env.ACTIVITY_STEPS),
+    streamResponses: parseBooleanFlag(env.STREAM_RESPONSES, true),
+    nativeStreaming: parseBooleanFlag(env.STREAM_NATIVE, true),
+    schedulesEnabled: parseBooleanFlag(env.SCHEDULES_ENABLED, true),
+    interactiveTimeoutMs: parseTimeoutMinutes(
+      env.INTERACTIVE_RUN_TIMEOUT_MINUTES,
+      DEFAULT_INTERACTIVE_TIMEOUT_MS,
+    ),
+    scheduledTimeoutMs: parseTimeoutMinutes(
+      env.SCHEDULED_RUN_TIMEOUT_MINUTES,
+      DEFAULT_SCHEDULED_TIMEOUT_MS,
+    ),
+    maxConcurrentRuns: parseConcurrency(
+      env.MAX_CONCURRENT_RUNS,
+      DEFAULT_MAX_CONCURRENT_RUNS,
+    ),
+    maxConcurrentRunsPerUser: parseConcurrency(
+      env.MAX_CONCURRENT_RUNS_PER_USER,
+      DEFAULT_MAX_CONCURRENT_RUNS_PER_USER,
+    ),
+    autoClassifierModel:
+      autoClassifierModel.length > 0 ? autoClassifierModel : undefined,
+    shutdownWaitMs: parseShutdownWaitMs(env.SHUTDOWN_WAIT_MS),
+  };
+}

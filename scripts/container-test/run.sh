@@ -1,7 +1,7 @@
 #!/bin/sh
 # Real-container tests for the upload race and the privilege layout.
 #
-#   scripts/container-test/run.sh new          build slack-claude-bot:hotfix-test from the working tree, run race + functional + knowledge
+#   scripts/container-test/run.sh new          build slack-claude-bot:hotfix-test from the working tree, run race + functional + knowledge + classifier
 #   scripts/container-test/run.sh old <ref>    build the same tag from git ref <ref> and run only the race (expected to FAIL)
 #
 # Uses only the tag slack-claude-bot:hotfix-test and throw-away volumes
@@ -13,7 +13,7 @@ IMAGE="${IMAGE:-slack-claude-bot:hotfix-test}"
 SECONDS_RACE="${RACE_SECONDS:-45}"
 
 cleanup() {
-    for c in scb-hotfix-race scb-hotfix-func scb-hotfix-knowledge; do docker rm -f "$c" >/dev/null 2>&1 || true; done
+    for c in scb-hotfix-race scb-hotfix-func scb-hotfix-knowledge scb-hotfix-classifier; do docker rm -f "$c" >/dev/null 2>&1 || true; done
     for v in scb-hotfix-data scb-hotfix-ws scb-hotfix-state; do docker volume rm -f "$v" >/dev/null 2>&1 || true; done
 }
 trap cleanup EXIT
@@ -40,6 +40,13 @@ new)
     cleanup
     echo "== knowledge race and layout =="
     run scb-hotfix-knowledge -e EXPECT_READONLY=1 --entrypoint node "$IMAGE" /test/knowledge.mjs
+    cleanup
+    echo "== classifier sandbox =="
+    # The stub replaces the bundled CLI only inside this container, so the real
+    # wrapper and Agent SDK path are exercised without calling Anthropic.
+    run scb-hotfix-classifier \
+        -v "$HERE/stub-claude:/app/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude:ro" \
+        --entrypoint node "$IMAGE" /test/classifier.mjs
     ;;
 old)
     REF="${2:?git ref}"

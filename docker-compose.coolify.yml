@@ -1,0 +1,66 @@
+# Deployed by Coolify from the `production` branch (see .github/workflows/ci.yml).
+# Same hardening as docker-compose.yml, but state and secrets live at a fixed
+# host path so they survive redeploys. Create it once, owned by root:
+#   /srv/slack-claude-bot/secrets/{slack_bot_token,slack_app_token,encryption_keys}
+#   /srv/slack-claude-bot/{data,workspaces,agent-state}
+# Run only one copy of the bot per Slack app.
+#
+# Every optional non-secret setting is passed through as ${VAR:-}. An empty
+# value means the documented default, never a looser security policy.
+services:
+  bot:
+    build: .
+    environment:
+      # Model and allow lists.
+      - CLAUDE_MODEL=${CLAUDE_MODEL:-}
+      - ALLOWED_MODELS=${ALLOWED_MODELS:-}
+      - ALLOWED_SLACK_USER_IDS=${ALLOWED_SLACK_USER_IDS:-}
+      - ADMIN_SLACK_USER_IDS=${ADMIN_SLACK_USER_IDS:-}
+      - ALLOWED_CREDENTIAL_TYPES=${ALLOWED_CREDENTIAL_TYPES:-}
+      # Capacity and timeouts.
+      - MAX_CONCURRENT_RUNS=${MAX_CONCURRENT_RUNS:-}
+      - MAX_CONCURRENT_RUNS_PER_USER=${MAX_CONCURRENT_RUNS_PER_USER:-}
+      - INTERACTIVE_RUN_TIMEOUT_MINUTES=${INTERACTIVE_RUN_TIMEOUT_MINUTES:-}
+      - SCHEDULED_RUN_TIMEOUT_MINUTES=${SCHEDULED_RUN_TIMEOUT_MINUTES:-}
+      - SHUTDOWN_WAIT_MS=${SHUTDOWN_WAIT_MS:-}
+      # Behaviour and presentation.
+      - CHANNEL_INSTRUCTIONS_EDITORS=${CHANNEL_INSTRUCTIONS_EDITORS:-}
+      - SCHEDULES_ENABLED=${SCHEDULES_ENABLED:-}
+      - ACTIVITY_STEPS=${ACTIVITY_STEPS:-}
+      - STREAM_RESPONSES=${STREAM_RESPONSES:-}
+      - STREAM_NATIVE=${STREAM_NATIVE:-}
+      - STATS_FOOTER=${STATS_FOOTER:-}
+      - SHOW_COST=${SHOW_COST:-}
+      - AUTO_CLASSIFIER_MODEL=${AUTO_CLASSIFIER_MODEL:-}
+      - BUNDLED_SKILLS_DIR=${BUNDLED_SKILLS_DIR:-}
+      - LOG_LEVEL=${LOG_LEVEL:-}
+      # Path overrides. Leave empty for the defaults that match the mounts below;
+      # a non-empty value must point at a separately mounted directory.
+      - DATA_DIR=${DATA_DIR:-}
+      - WORKSPACES_DIR=${WORKSPACES_DIR:-}
+      - AGENT_STATE_DIR=${AGENT_STATE_DIR:-}
+    volumes:
+      - /srv/slack-claude-bot/data:/app/data
+      - /srv/slack-claude-bot/workspaces:/app/workspaces
+      - /srv/slack-claude-bot/agent-state:/app/agent-state
+      - /srv/slack-claude-bot/secrets:/run/secrets:ro
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=256m
+    restart: unless-stopped
+    init: true
+    # Must exceed the bot's bounded shutdown (SHUTDOWN_WAIT_MS, max 20s, plus
+    # app.stop()), exactly like docker-compose.yml.
+    stop_grace_period: 30s
+    mem_limit: 2g
+    pids_limit: 512
+    user: "0:0"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - SETPCAP
+      - CHOWN
