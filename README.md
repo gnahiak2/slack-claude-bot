@@ -1,5 +1,7 @@
 # slack-claude-bot
 
+[![CI](https://github.com/gnahiak2/slack-claude-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/gnahiak2/slack-claude-bot/actions/workflows/ci.yml)
+
 A Slack bot that runs Claude for each Slack user on that user's own Claude
 credential. It uses [Bolt for JavaScript](https://slack.dev/bolt-js/) in Socket
 Mode and drives the
@@ -695,7 +697,10 @@ bot starts exactly as before, logs one line and listens on nothing.
    prefix to it in Coolify (Traefik). The callback server answers the path from
    `SLACK_OAUTH_REDIRECT_URL` **and** the same path without its first segment,
    plus `/healthz` in both forms, so a proxy that strips the prefix works too.
-   Everything else is a 404.
+   Everything else is a 404. The health route answers `{"ok":true}` and, when
+   the container was given a full 40-character `SOURCE_COMMIT` (Coolify passes
+   the deployed commit), `{"ok":true,"commit":"<sha>"}`; any other value is
+   omitted and nothing else is reported.
 
 **The manifest update is optional for the bot, not for the feature.** The new
 manifest entries — `features.agent_view`, `settings.is_mcp_enabled`,
@@ -1921,10 +1926,67 @@ loads real b6f3a80 store files from `test/fixtures/b6f3a80/`.
 
 ## Automatic deployment
 
-`.github/workflows/ci.yml` runs the typecheck, tests, build and Docker build on
-every pull request and every push to `main`. When a push to `main` passes, the
-workflow fast-forwards the `production` branch, and Coolify deploys that branch
-from `docker-compose.coolify.yml`. A failing commit is never deployed.
+`.github/workflows/ci.yml` runs on every pull request and every push to `main`:
+
+| Job | What it does |
+| --- | --- |
+| `test` | `npm ci`, the typecheck, the full test suite and the TypeScript build |
+| `container` | Builds the image once and runs the container suites against it: the upload race, the privilege layout and its migration, the channel-knowledge snapshots, the classifier sandbox and the Slack MCP token isolation. Then an upgrade and rollback: the image built from the `origin/main` tree seeds throw-away volumes, this build reads and extends that data, and the `origin/main` image reads what this build left behind |
+| `promote` | Only on a push to `main`, and only after `test` and `container` pass: fast-forwards the `production` branch |
+| `verify-deploy` | Only on a push to `main`, after `promote`: waits until the deployed commit answers from the public health route |
+
+Coolify deploys the `production` branch from `docker-compose.coolify.yml`, so a
+commit that fails `test` or `container` is never deployed. No job needs a
+secret: the container suites use fixed fake tokens and throw-away container
+names and volumes, and every action is pinned to a full commit SHA.
+
+A newer push to a pull request cancels the run it supersedes. A push to `main`
+never cancels an earlier run; it waits behind it, because each one is a deploy.
+
+### How a deploy is verified
+
+A 200 from the health route proves nothing while the old container is still
+answering, so the route also says which commit it runs. Coolify puts the commit
+it deployed into its runtime `.env` file as `SOURCE_COMMIT`, and passes that
+file to the container as an env file; `docker-compose.coolify.yml` lists it as
+an env file on purpose and must not list `SOURCE_COMMIT` under `environment:`,
+because a `${SOURCE_COMMIT}` reference there would make Coolify create an
+application variable of that name and stop injecting the real commit. No build
+argument is needed: `SOURCE_COMMIT` is a
+[predefined application variable](https://coolify.io/docs/applications/configuration/environment-variables)
+available in the container by default, so `Advanced → Build → Source commit
+availability` stays at "Runtime only" and the Docker build cache keeps working
+(see also "Application build arguments" in the
+[Docker Compose build docs](https://coolify.io/docs/applications/builds/docker-compose)).
+
+`/claude/healthz` reports `{"ok":true,"commit":"<40-hex sha>"}` when that
+variable is a full 40-character hex SHA, and just `{"ok":true}` when it is
+missing or anything else (a local run, an older image, a truncated value).
+Nothing else is exposed. `verify-deploy` polls
+`https://api.gnahiak2.dev/claude/healthz` every 10 seconds for up to ten
+minutes; it passes when the route reports the commit just deployed or a newer
+commit built on top of it, and fails the run otherwise with the last response:
+the old container still answering, the route not answering, or an answer with
+no commit in it. Nothing is rolled back automatically.
+
+### Security checks and updates
+
+Two more workflows run without any secret:
+
+- `.github/workflows/codeql.yml` analyses `javascript-typescript` and `actions`
+  on pull requests, on pushes to `main` and once a week.
+- `.github/workflows/security.yml` reviews dependency changes on pull requests,
+  scans the built image with Trivy (fails only on fixable CRITICAL findings, and
+  reports unfixed ones without failing), and scans the repository and its
+  history with gitleaks. The only allowlisted values are the fake tokens the
+  tests use, each limited to one file and one literal in `.gitleaks.toml`.
+
+Nothing scheduled promotes, deploys or changes `production`.
+
+`.github/dependabot.yml` opens weekly updates for npm, GitHub Actions and
+Docker, with minor and patch updates grouped into one pull request per
+ecosystem. Nothing merges automatically. The Node major version is not bumped:
+`node:22-slim` in the `Dockerfile` and `@types/node` ignore major updates.
 
 To set it up on another server, create a Coolify application from your fork
 (branch `production`, build pack Docker Compose, file
@@ -1937,7 +1999,8 @@ For the optional Slack-account feature, also add the three settings above plus
 prefix to the container's `OAUTH_PORT` in Coolify; the compose file `expose`s
 that port and publishes nothing, so the callback is reachable only through the
 proxy. Other services may share that hostname: the bot sets no cookies and no
-HSTS, so it cannot affect them.
+HSTS, so it cannot affect them. That feature also serves the health route, so
+without it `verify-deploy` has nothing to poll and fails the run.
 
 ## License
 
