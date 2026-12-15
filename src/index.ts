@@ -159,6 +159,7 @@ async function main(): Promise<void> {
     autoClassifierModel,
     slackApiUrl,
     shutdownWaitMs,
+    commit,
   } = parseRuntimeConfig(process.env);
 
   const secrets = await loadRuntimeSecrets({ log });
@@ -316,6 +317,7 @@ async function main(): Promise<void> {
         },
         inUse: async ({ accessToken }) =>
           (await slackTokens.findByAccessToken(accessToken).catch(() => null)) !== null,
+        commit,
         log,
       });
       await oauthServer.listen();

@@ -155,6 +155,27 @@ test("compose: optional settings are empty-safe passthroughs and no secrets go i
   assert.deepEqual(coolify.get("secrets"), undefined);
 });
 
+test("compose: SOURCE_COMMIT arrives through Coolify's .env, never as an environment entry", () => {
+  const coolify = readService("docker-compose.coolify.yml", "bot");
+  const environment = coolify.get("environment");
+  assert.ok(Array.isArray(environment));
+  // A `${SOURCE_COMMIT...}` entry would make Coolify's compose parser create an
+  // application variable of that name, and Coolify only injects its own
+  // SOURCE_COMMIT while no such variable exists: the health route would then
+  // never report the deployed commit.
+  assert.deepEqual(
+    environment.filter((entry) => entry.startsWith("SOURCE_COMMIT")),
+    [],
+    "SOURCE_COMMIT must not be listed under environment:",
+  );
+  const raw = readFileSync(path.join(ROOT, "docker-compose.coolify.yml"), "utf8");
+  assert.match(
+    raw,
+    /^\s+env_file:\n\s+- path: \.env\n\s+required: false$/m,
+    "Coolify's .env is passed as an optional env file, which is how SOURCE_COMMIT reaches the container",
+  );
+});
+
 test("compose: the local file publishes the OAuth callback on loopback only", () => {
   const local = readService("docker-compose.yml", "bot");
   assert.deepEqual(unquoted(local.get("ports")), [
@@ -215,9 +236,19 @@ test("config: an empty string is the documented default for every compose settin
   assert.equal(empty.maxConcurrentRunsPerUser, 2);
   assert.equal(empty.autoClassifierModel, undefined);
   assert.equal(empty.shutdownWaitMs, 10_000);
+  assert.equal(empty.commit, null, "no SOURCE_COMMIT means no commit, never a blank one");
   assert.equal(empty.logLevel, LogLevel.INFO);
   assert.equal(empty.dataDir, path.resolve("data"));
   assert.equal(empty.workspacesDir, path.resolve("workspaces"));
+});
+
+test("config: SOURCE_COMMIT is the deployed commit only when it is a full SHA", () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  assert.equal(parseRuntimeConfig({ SOURCE_COMMIT: sha }).commit, sha);
+  assert.equal(parseRuntimeConfig({ SOURCE_COMMIT: sha.toUpperCase() }).commit, sha);
+  for (const value of ["", "unknown", sha.slice(0, 7), `${sha}\n${sha}`]) {
+    assert.equal(parseRuntimeConfig({ SOURCE_COMMIT: value }).commit, null, value);
+  }
 });
 
 test("config: empty path and directory overrides use the default", () => {

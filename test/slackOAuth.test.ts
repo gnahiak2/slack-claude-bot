@@ -539,6 +539,8 @@ async function startCallback(
     /** True when the minted token is already connected to another user. */
     inUse?: (args: { accessToken: string }) => Promise<boolean>;
     maxConcurrent?: number;
+    /** Raw SOURCE_COMMIT value (the server validates it). */
+    commit?: string | null;
   } = {},
 ): Promise<Harness> {
   const states = options.states ?? new OAuthStateStore();
@@ -569,6 +571,7 @@ async function startCallback(
     ...(options.inUse ? { inUse: options.inUse } : {}),
     ...(options.maxConcurrent !== undefined ? { maxConcurrent: options.maxConcurrent } : {}),
     ...(options.limiter ? { limiter: options.limiter } : {}),
+    ...(options.commit !== undefined ? { commit: options.commit } : {}),
     log: (message) => logs.push(message),
   });
   await server.listen();
@@ -620,6 +623,67 @@ test("callback: health answers both forms and carries no secrets", async () => {
     assert.deepEqual(harness.logs, []);
   } finally {
     await harness.close();
+  }
+});
+
+test("callback: healthz reports the commit it runs when SOURCE_COMMIT is a full SHA", async () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const harness = await startCallback({ commit: sha });
+  try {
+    for (const path of ["/claude/healthz", "/healthz"]) {
+      const response = await fetch(`${harness.baseUrl}${path}`);
+      assert.equal(response.status, 200, path);
+      assert.deepEqual(await response.json(), { ok: true, commit: sha });
+      assert.equal(response.headers.get("cache-control"), "no-store");
+    }
+    // Nothing else is exposed: the body is exactly these two keys.
+    const body = (await (await fetch(`${harness.baseUrl}/healthz`)).json()) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(body).sort(), ["commit", "ok"]);
+    assert.deepEqual(harness.logs, []);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("callback: healthz normalizes an upper-case commit to lower case", async () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const harness = await startCallback({ commit: sha.toUpperCase() });
+  try {
+    assert.deepEqual(await (await fetch(`${harness.baseUrl}/healthz`)).json(), {
+      ok: true,
+      commit: sha,
+    });
+  } finally {
+    await harness.close();
+  }
+});
+
+test("callback: healthz omits a commit that is not a full 40-character SHA", async () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  // Every one of these would make a deploy check compare against nothing at
+  // best, and echo an unusable value at worst.
+  const unusable = [
+    "",
+    "   ",
+    "unknown",
+    "main",
+    sha.slice(0, 7),
+    sha.slice(0, 39),
+    `${sha}0`,
+    `g${sha.slice(1)}`,
+    `${sha.slice(0, 20)} ${sha.slice(20)}`,
+    "0".repeat(41),
+    "0".repeat(40) + "\n0",
+  ];
+  for (const commit of unusable) {
+    const harness = await startCallback({ commit });
+    try {
+      const response = await fetch(`${harness.baseUrl}/healthz`);
+      assert.equal(response.status, 200, JSON.stringify(commit));
+      assert.deepEqual(await response.json(), { ok: true }, JSON.stringify(commit));
+    } finally {
+      await harness.close();
+    }
   }
 });
 

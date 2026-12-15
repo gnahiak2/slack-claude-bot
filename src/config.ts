@@ -21,6 +21,7 @@ import {
   parseInstructionsEditors,
   type InstructionsEditors,
 } from "./channelConfig.js";
+import { parseCommit } from "./commit.js";
 import { parseAllowedCredentialTypes, type CredentialType } from "./credentials.js";
 import {
   DEFAULT_INTERACTIVE_TIMEOUT_MS,
@@ -69,6 +70,11 @@ export interface RuntimeConfig {
   /** Optional Slack Web API base URL (tests/proxies); undefined means Slack. */
   slackApiUrl: string | undefined;
   shutdownWaitMs: number;
+  /**
+   * The commit Coolify reports for this deployment, or null when
+   * `SOURCE_COMMIT` is unset or not a full 40-character hex SHA.
+   */
+  commit: string | null;
 }
 
 /** Resolve a directory setting; empty and whitespace mean the default. */
@@ -138,5 +144,6 @@ export function parseRuntimeConfig(
       autoClassifierModel.length > 0 ? autoClassifierModel : undefined,
     slackApiUrl: slackApiUrl.length > 0 ? slackApiUrl : undefined,
     shutdownWaitMs: parseShutdownWaitMs(env.SHUTDOWN_WAIT_MS),
+    commit: parseCommit(env.SOURCE_COMMIT),
   };
 }
