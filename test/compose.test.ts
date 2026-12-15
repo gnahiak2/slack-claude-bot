@@ -123,9 +123,6 @@ test("compose: optional settings are empty-safe passthroughs and no secrets go i
     "AUTO_CLASSIFIER_MODEL",
     "BUNDLED_SKILLS_DIR",
     "LOG_LEVEL",
-    "DATA_DIR",
-    "WORKSPACES_DIR",
-    "AGENT_STATE_DIR",
   ]);
 
   const seen = new Set<string>();
@@ -161,8 +158,6 @@ test("config: an empty string is the documented default for every compose settin
     "SHOW_COST",
     "AUTO_CLASSIFIER_MODEL",
     "LOG_LEVEL",
-    "DATA_DIR",
-    "WORKSPACES_DIR",
   ];
 
   const unset = parseRuntimeConfig({});

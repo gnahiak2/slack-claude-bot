@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { SUBSCRIPTION_TERMS_WARNING } from "../src/credentials.ts";
 import {
   LOGIN_STORE_FAILED_TEXT,
   LOGIN_SUBMIT_CALLBACK,
@@ -50,6 +51,11 @@ test("modal ack: a valid token produces no error payload", () => {
 test("modal: view and reply text never contain a token", () => {
   const view = JSON.stringify(loginView("U123", new Set(["oauth", "api"])));
   assert.ok(view.includes(LOGIN_SUBMIT_CALLBACK));
+  assert.ok(
+    view.includes(SUBSCRIPTION_TERMS_WARNING),
+    "subscription logins carry the terms warning",
+  );
+  assert.match(view, /code\.claude\.com\/docs\/en\/legal-and-compliance/);
   assert.ok(!view.includes(OAUTH));
   assert.ok(!loginSavedText("oauth_token").includes("sk-ant"));
   assert.ok(!LOGIN_STORE_FAILED_TEXT.includes("sk-ant"));

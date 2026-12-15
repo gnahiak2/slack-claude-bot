@@ -21,7 +21,7 @@ OLD_IMAGE="${OLD_IMAGE:-slack-claude-bot:origin-main-test}"
 OLD_REF="${OLD_REF:-origin/main}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/scb-upgrade.XXXXXX")"
 OLD_SRC="$(mktemp -d "${TMPDIR:-/tmp}/scb-upgrade-src.XXXXXX")"
-NAMES="scb-upgrade-seed scb-upgrade-check-new scb-upgrade-new scb-upgrade-check-old scb-upgrade-old"
+NAMES="scb-upgrade-seed scb-upgrade-check-new scb-upgrade-new scb-upgrade-check-old scb-upgrade-old scb-upgrade-old-newenv"
 
 cleanup() {
     for name in $NAMES; do docker rm -f "$name" >/dev/null 2>&1 || true; done
@@ -32,7 +32,6 @@ cleanup() {
     rm -rf "$TMP" "$OLD_SRC" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
-cleanup
 
 if ! docker image inspect "$NEW_IMAGE" >/dev/null 2>&1; then
     echo "== building $NEW_IMAGE =="
@@ -78,8 +77,20 @@ run_container() { # name, docker-run args... (including the image)
         "$@"
 }
 
-startup() { # name, image, logfile
+startup() { # name, image, logfile, [old]
     echo "== $1 startup ($2) =="
+    # New image: every optional setting from docker-compose.coolify.yml, empty.
+    # Old image: origin/main's compose only passed CLAUDE_MODEL; its code treats
+    # an empty DATA_DIR as "", so use the options that image shipped with.
+    envargs="-e CLAUDE_MODEL= -e ALLOWED_MODELS= -e ALLOWED_SLACK_USER_IDS= \
+        -e ADMIN_SLACK_USER_IDS= -e ALLOWED_CREDENTIAL_TYPES= \
+        -e MAX_CONCURRENT_RUNS= -e MAX_CONCURRENT_RUNS_PER_USER= \
+        -e INTERACTIVE_RUN_TIMEOUT_MINUTES= -e SCHEDULED_RUN_TIMEOUT_MINUTES= \
+        -e SHUTDOWN_WAIT_MS= -e CHANNEL_INSTRUCTIONS_EDITORS= \
+        -e SCHEDULES_ENABLED= -e ACTIVITY_STEPS= -e STREAM_RESPONSES= \
+        -e STREAM_NATIVE= -e STATS_FOOTER= -e SHOW_COST= \
+        -e AUTO_CLASSIFIER_MODEL= -e BUNDLED_SKILLS_DIR= -e LOG_LEVEL="
+    if [ "${4:-new}" = "old" ]; then envargs="-e CLAUDE_MODEL="; fi
     set +e
     timeout 25s docker run --rm --name "$1" \
         --user 0:0 --security-opt no-new-privileges:true \
@@ -90,15 +101,7 @@ startup() { # name, image, logfile
         -v "$TMP/workspaces:/app/workspaces" \
         -v "$TMP/agent-state:/app/agent-state" \
         -v "$TMP/secrets:/run/secrets:ro" \
-        -e CLAUDE_MODEL= -e ALLOWED_MODELS= -e ALLOWED_SLACK_USER_IDS= \
-        -e ADMIN_SLACK_USER_IDS= -e ALLOWED_CREDENTIAL_TYPES= \
-        -e MAX_CONCURRENT_RUNS= -e MAX_CONCURRENT_RUNS_PER_USER= \
-        -e INTERACTIVE_RUN_TIMEOUT_MINUTES= -e SCHEDULED_RUN_TIMEOUT_MINUTES= \
-        -e SHUTDOWN_WAIT_MS= -e CHANNEL_INSTRUCTIONS_EDITORS= \
-        -e SCHEDULES_ENABLED= -e ACTIVITY_STEPS= -e STREAM_RESPONSES= \
-        -e STREAM_NATIVE= -e STATS_FOOTER= -e SHOW_COST= \
-        -e AUTO_CLASSIFIER_MODEL= -e BUNDLED_SKILLS_DIR= -e LOG_LEVEL= \
-        -e DATA_DIR= -e WORKSPACES_DIR= -e AGENT_STATE_DIR= \
+        $envargs \
         "$2" >"$3" 2>&1
     code=$?
     set -e
@@ -118,6 +121,10 @@ startup scb-upgrade-new "$NEW_IMAGE" "$TMP/new-startup.log"
 echo "== rollback: origin/main image reads the data the new image left =="
 run_container scb-upgrade-check-old --entrypoint node "$OLD_IMAGE" /test/upgrade-check.mjs
 
-startup scb-upgrade-old "$OLD_IMAGE" "$TMP/old-startup.log"
+startup scb-upgrade-old "$OLD_IMAGE" "$TMP/old-startup.log" old
+
+# Extra observation for an image-only rollback that keeps the new compose file:
+# origin/main does not treat an empty DATA_DIR as unset.
+startup scb-upgrade-old-newenv "$OLD_IMAGE" "$TMP/old-startup-newenv.log" new
 
 echo "== upgrade test finished =="

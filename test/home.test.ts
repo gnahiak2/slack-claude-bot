@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { SUBSCRIPTION_TERMS_WARNING } from "../src/credentials.ts";
 import { buildModelPolicy } from "../src/models.ts";
 import { emptyTotals } from "../src/usage.ts";
 import {
@@ -127,6 +128,7 @@ test("home: not connected explains how to get a token and offers Connect", () =>
   assert.ok(text.includes("Not connected"));
   assert.ok(text.includes("claude setup-token"));
   assert.ok(text.includes("API key"));
+  assert.ok(text.includes(SUBSCRIPTION_TERMS_WARNING));
   assert.deepEqual(accountButtonTexts(blocks), ["Connect"]);
 
   const actions = blocks.find((block) => block.type === "actions") as {
@@ -151,6 +153,7 @@ test("home: connected with a subscription token shows the masked preview and dat
   assert.ok(text.includes("Connected with a Claude subscription token"));
   assert.ok(text.includes(maskCredential(OAUTH)));
   assert.ok(text.includes("saved 2026-12-13 10:04 UTC"));
+  assert.ok(text.includes(SUBSCRIPTION_TERMS_WARNING));
   assert.deepEqual(accountButtonTexts(blocks), ["Replace token", "Disconnect"]);
 
   // Never the token itself, not even a large part of it.

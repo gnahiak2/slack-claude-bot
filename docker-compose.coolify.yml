@@ -34,11 +34,8 @@ services:
       - AUTO_CLASSIFIER_MODEL=${AUTO_CLASSIFIER_MODEL:-}
       - BUNDLED_SKILLS_DIR=${BUNDLED_SKILLS_DIR:-}
       - LOG_LEVEL=${LOG_LEVEL:-}
-      # Path overrides. Leave empty for the defaults that match the mounts below;
-      # a non-empty value must point at a separately mounted directory.
-      - DATA_DIR=${DATA_DIR:-}
-      - WORKSPACES_DIR=${WORKSPACES_DIR:-}
-      - AGENT_STATE_DIR=${AGENT_STATE_DIR:-}
+      # Paths are deliberately fixed by the volumes below; do not let an
+      # environment value move data outside them.
     volumes:
       - /srv/slack-claude-bot/data:/app/data
       - /srv/slack-claude-bot/workspaces:/app/workspaces
