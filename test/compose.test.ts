@@ -1,3 +1,4 @@
+import "./keepAlive.js";
 /**
  * Deployment configuration tests.
  *

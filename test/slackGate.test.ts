@@ -1,3 +1,4 @@
+import "./keepAlive.js";
 /**
  * `ALLOWED_SLACK_USER_IDS` must cover every request type: slash commands,
  * actions, modal submissions, reactions and the Home tab. Logout and disconnect

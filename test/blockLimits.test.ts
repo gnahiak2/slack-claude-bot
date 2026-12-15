@@ -1,3 +1,4 @@
+import "./keepAlive.js";
 /**
  * Every card, modal and the Home view must fit Slack's documented limits at
  * maximum sizes, and modal validation must keep the modal open with field

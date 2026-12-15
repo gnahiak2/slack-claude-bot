@@ -1,3 +1,4 @@
+import "./keepAlive.js";
 /**
  * Startup smoke test against a local fake Slack API and Socket Mode endpoint.
  *

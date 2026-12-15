@@ -1,3 +1,4 @@
+import "./keepAlive.js";
 /**
  * Store files must be refused when their JSON parses but the shape or version
  * is not one this build understands.

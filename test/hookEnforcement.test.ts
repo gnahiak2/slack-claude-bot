@@ -1,3 +1,4 @@
+import "./keepAlive.js";
 /**
  * Hook enforcement proven against the real Claude Code CLI.
  *
