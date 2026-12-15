@@ -10,6 +10,14 @@
 #   secrets/slack_app_token    xapp-…   app-level token (connections:write)
 #   secrets/encryption_keys    k1:<64 hex>   master key for users.json
 #
+# Optional (only for Slack's hosted MCP server, never required):
+#
+#   secrets/slack_client_secret   the Slack app's client secret
+#
+# Create it by hand when you enable that feature:
+#   printf '%s' "$SECRET" > secrets/slack_client_secret && chmod 600 ...
+# A missing file only leaves the feature off; startup is unaffected.
+#
 # Compose mounts these at /run/secrets/<name> as bind mounts, so the host file
 # mode is what the container sees. The bot refuses group/world readable files.
 #

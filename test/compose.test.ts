@@ -61,6 +61,12 @@ function readService(file: string, name: string): ComposeService {
   return service;
 }
 
+/** Compose allows a quoted list item; compare the value it means. */
+function unquoted(value: ComposeValue | undefined): string[] {
+  const items = Array.isArray(value) ? value : value === undefined ? [] : [value];
+  return items.map((item) => item.replace(/^"(.*)"$/, "$1"));
+}
+
 const SECURITY_KEYS = [
   "read_only",
   "tmpfs",
@@ -124,6 +130,10 @@ test("compose: optional settings are empty-safe passthroughs and no secrets go i
     "AUTO_CLASSIFIER_MODEL",
     "BUNDLED_SKILLS_DIR",
     "LOG_LEVEL",
+    // Slack's hosted MCP server (optional; a missing secret leaves it off).
+    "SLACK_CLIENT_ID",
+    "SLACK_OAUTH_REDIRECT_URL",
+    "OAUTH_PORT",
   ]);
 
   const seen = new Set<string>();
@@ -136,6 +146,29 @@ test("compose: optional settings are empty-safe passthroughs and no secrets go i
   for (const name of seen) {
     assert.doesNotMatch(name, /TOKEN|SECRET|KEY|PASSWORD/i);
   }
+
+  // The Slack client secret is a secret file, never an environment value: the
+  // Coolify file mounts all of /srv/slack-claude-bot/secrets at /run/secrets, so
+  // the default path works and a missing file only disables the feature.
+  assert.equal(coolify.get("ports"), undefined, "Coolify publishes no host port");
+  assert.deepEqual(unquoted(coolify.get("expose")), ["${OAUTH_PORT:-3000}"]);
+  assert.deepEqual(coolify.get("secrets"), undefined);
+});
+
+test("compose: the local file publishes the OAuth callback on loopback only", () => {
+  const local = readService("docker-compose.yml", "bot");
+  assert.deepEqual(unquoted(local.get("ports")), [
+    "127.0.0.1:${OAUTH_PORT:-3000}:${OAUTH_PORT:-3000}",
+  ]);
+  assert.equal(local.get("expose"), undefined);
+  // The optional client secret is a directory mount, so a missing file cannot
+  // make `docker compose up` fail.
+  const volumes = local.get("volumes");
+  assert.ok(Array.isArray(volumes));
+  assert.ok(
+    (volumes as string[]).includes("./secrets:/app/secrets-optional:ro"),
+    "optional Slack client secret directory",
+  );
 });
 
 test("config: an empty string is the documented default for every compose setting", () => {

@@ -8,6 +8,30 @@
 #
 # Then install the app and copy the xoxb (OAuth & Permissions) and xapp
 # (Basic Information -> App-Level Token with connections:write) tokens.
+#
+# ---------------------------------------------------------------------------
+# Optional: Slack's hosted MCP server, used as each Slack user
+# ---------------------------------------------------------------------------
+# `features.agent_view` gives the app the Agent messaging experience (the
+# Messages tab with an agent container, per Slack's manifest reference: new apps
+# can only use `agent_view`; the older `assistant_view` is deprecated in Feb
+# 2027 and switching to `agent_view` cannot be reversed). `settings.is_mcp_enabled`
+# turns on the app's Slack MCP server access, and `oauth_config.scopes.user`
+# lists the user scopes its tools need.
+#
+# `redirect_urls` must contain your own OAuth callback URL, and
+# SLACK_OAUTH_REDIRECT_URL must be exactly that URL (https only). The example
+# below is a placeholder: replace it. For a deployment reached at
+# https://api.example.com/claude/slack/oauth/callback the entry would be
+# https://api.example.com/claude/slack/oauth/callback.
+#
+# No static `suggested_prompts`: they would stop the bot from setting dynamic
+# ones (`static_prompts_configured`). The bot sets up to four per user when the
+# Messages tab opens.
+#
+# Leave `token_rotation_enabled: false`: it rotates the *bot* token (expiring
+# it), which this bot does not implement. The user tokens from this flow are
+# handled with or without a refresh token.
 
 display_information:
   name: Claude
@@ -25,13 +49,19 @@ features:
     home_tab_enabled: true
     messages_tab_enabled: true
     messages_tab_read_only_enabled: false
+  # Agent messaging experience: conversations live in the Messages tab, with
+  # threads in a timeline. Suggested prompts are set dynamically per user (see
+  # the note above), and `app_context_changed` tells the bot what the user is
+  # looking at so a public channel can be named in a prompt.
+  agent_view:
+    agent_description: Claude runs on your own Claude account and can search and read your Slack, plus the tools you enable. Slack MCP writes always ask you first.
   slash_commands:
     - command: /claude-login
       description: Connect your own Claude credential
       usage_hint: "[opens a modal]"
       should_escape: false
     - command: /claude-logout
-      description: Delete your stored Claude credential
+      description: Delete your stored Claude credential and Slack connection
       should_escape: false
     - command: /claude-reset
       description: Clear all of your stored thread sessions
@@ -42,7 +72,46 @@ features:
       should_escape: false
 
 oauth_config:
+  # Replace with your own callback URL. It must match SLACK_OAUTH_REDIRECT_URL
+  # exactly (Slack also accepts a subdirectory of a configured redirect URL).
+  redirect_urls:
+    - https://example.com/claude/slack/oauth/callback
   scopes:
+    # User scopes are only used by the optional hosted-MCP feature: each user
+    # authorizes their own account. No users:read.email.
+    # Kept identical to SLACK_USER_SCOPES in src/slackOAuth.ts (a test asserts it).
+    user:
+      - search:read.public
+      - search:read.private
+      - search:read.mpim
+      - search:read.im
+      - search:read.files
+      - search:read.users
+      - channels:history
+      - groups:history
+      - mpim:history
+      - im:history
+      - files:read
+      - emoji:read
+      - chat:write
+      - reactions:write
+      - reactions:read
+      - canvases:read
+      - canvases:write
+      - files:write
+      - lists:read
+      - lists:write
+      - todos:read
+      - todos:write
+      - channels:write
+      - groups:write
+      - im:write
+      - mpim:write
+      - channels:read
+      - groups:read
+      - mpim:read
+      - im:read
+      - users:read
     bot:
       - app_mentions:read
       # Thread history, used to give a user's first reply in a thread the
@@ -74,18 +143,23 @@ oauth_config:
       - reactions:read
       # send_file: files.uploadV2 of a file from the requester's workspace.
       - files:write
+      # assistant.threads.setSuggestedPrompts for the agent view (optional: the
+      # bot works without it and logs nothing the user sees).
+      - assistant:write
       # Note: the live activity block and text streaming only need chat:write
       # (already above). assistant.threads.setStatus is attempted through the
-      # compatibility bridge with chat:write and is treated as optional; the
-      # activity block works in every conversation without an agent surface.
+      # compatibility bridge with assistant:write and is treated as optional.
 
 settings:
   event_subscriptions:
     bot_events:
       - app_mention
       - message.im
-      # The Home tab: republished on every open (and after every change).
+      # The Home tab (tab=home) and the agent's Messages tab (tab=messages).
       - app_home_opened
+      # Agent view: what the user is looking at, so suggested prompts can name a
+      # public channel they are a member of.
+      - app_context_changed
       # Channel/group thread messages: `!` commands, muted threads, opt-in
       # thread replies where Claude already answered, and (in auto mode) the
       # classified top-level questions. Everything else is ignored.
@@ -98,3 +172,5 @@ settings:
   org_deploy_enabled: false
   socket_mode_enabled: true
   token_rotation_enabled: false
+  # Lets this app act as an MCP client for Slack's hosted MCP server.
+  is_mcp_enabled: true

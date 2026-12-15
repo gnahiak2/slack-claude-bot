@@ -5,6 +5,14 @@ services:
     # .env holds non-secret settings only (model, allowlists, log level, paths).
     env_file:
       - .env
+    # Slack's hosted MCP server needs a public OAuth callback. The bot listens
+    # on OAUTH_PORT (default 3000) only when SLACK_CLIENT_ID,
+    # SLACK_OAUTH_REDIRECT_URL and the slack_client_secret file are all present;
+    # otherwise nothing listens and this mapping is unused. Bound to loopback so
+    # it is never on a public interface: put your own proxy (ngrok, Caddy,
+    # Cloudflare Tunnel, ...) in front of it.
+    ports:
+      - "127.0.0.1:${OAUTH_PORT:-3000}:${OAUTH_PORT:-3000}"
     # Secret files are mounted at /run/secrets/<name>. They are bind mounts, so
     # the mode of the host file is what the bot sees: create them with
     # scripts/init-secrets.sh (0600) and never commit them.
@@ -21,6 +29,11 @@ services:
       - ./data:/app/data
       - ./workspaces:/app/workspaces
       - ./agent-state:/app/agent-state
+      # Optional: the Slack app's client secret for the hosted-MCP OAuth flow.
+      # Mounted as a directory (not a compose secret) so a missing file cannot
+      # break `docker compose up`; point SLACK_CLIENT_SECRET_FILE (in .env) at
+      # /app/secrets-optional/slack_client_secret to use it.
+      - ./secrets:/app/secrets-optional:ro
     # Read-only root filesystem: code, node_modules and /usr cannot be modified
     # at runtime, even by root. Everything that must be written is one of the
     # volumes above (data, workspaces, agent-state - including every agent's

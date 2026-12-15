@@ -19,6 +19,7 @@ client. This table is deliberately explicit about what is missing:
 | Claude credential | Each Slack user stores their own OAuth token or API key; runs use only that credential | There is no workspace-wide Claude account, shared billing identity or automatic claude.ai sign-in |
 | Chat surface | Slack mentions, DMs, opted-in channel threads, and the Home tab | Not a standalone web chat app; conversation lives in Slack threads |
 | Connectors | Per-user HTTPS remote MCP servers added as `http`/`sse`; tools ask for approval before each call unless read-only or always allowed | **No claude.ai connectors**, no connector catalogue/sync, no local stdio connectors; `readOnlyHint` comes from the server and is not trustworthy on its own |
+| Slack account | Optional: each user connects their own Slack account through OAuth, and the bot proxies Slack's hosted MCP server for them (`!slack`, App Home); private content only in their DM, every write approved | **Not a full Slack client**: no auto-join, no channel administration, no message deletion, and writes are always one-at-a-time approvals |
 | Memory | Personal notes and per-channel notes (`remember` / `!memory`) | **No account memory**: claude.ai memories are not imported or synced, and notes are not shared across users or channels |
 | Past chats | Per-thread sessions in `data/sessions.json` with transcripts in the user's `agent-state/<uid>/claude` | **No past chats** from claude.ai and no cross-thread chat history UI; `/claude-reset`, `!restart` and `!fork` are the session tools |
 | Projects | Channel settings (instructions, defaults, participation, budget) and channel knowledge files | **No claude.ai projects**, project knowledge bases or synced instructions across workspaces |
@@ -69,6 +70,13 @@ client. This table is deliberately explicit about what is missing:
   requester's approval through a PreToolUse hook that holds under
   `bypassPermissions` unless the tool declares read-only or the user chose
   Always allow this tool.
+- **Your own Slack account (optional)**: each user can connect their Slack
+  account with `!slack connect` (or the Home tab) and the bot then proxies
+  Slack's hosted MCP server for **that user**, so Claude can search and read
+  their Slack and, with an approval card showing every argument, write to it as
+  them. The user token never reaches the agent process; outside the user's DM
+  with the bot only public channels and public search are readable, and
+  scheduled runs can read but never write.
 - **Budgets**: monthly personal and channel budgets are checked before every
   run including scheduled ones, the remaining budget is passed as
   `maxBudgetUsd`, spend is recorded afterwards (stopped and failed runs record a
@@ -145,6 +153,9 @@ Slack (Socket Mode)  ->  src/index.ts       triggers, commands, modals, App Home
                          src/askUser.ts     ask_user tool + clarifying-question modal
                          src/memoryTools.ts, src/scheduleTools.ts  memory/schedule tools
                          src/connectors.ts, src/connectorApproval.ts  MCP connectors + approvals
+                         src/slackOAuth.ts, src/slackUserTokens.ts  Slack account OAuth + sealed tokens
+                         src/slackMcpProxy.ts, src/slackMcpPolicy.ts  proxy to Slack's hosted MCP server
+                         src/slackConnect.ts, src/slackPrompts.ts  !slack, Home section, agent-view prompts
                          src/channelConfig.ts, src/channelPolicy.ts  channel settings + rules
                          src/participation.ts, src/replyRegistry.ts  unprompted messages, mutes
                          src/budget.ts      monthly budgets + warnings
@@ -229,8 +240,18 @@ edit, or re-paste the whole manifest and keep your tokens) and then
 issuing tokens without those scopes, and the tools that need them fail with a
 missing-scope error.
 
+The manifest also declares the **agent view** (`features.agent_view`, the
+documented experience for new apps), Slack's MCP opt-in
+(`settings.is_mcp_enabled: true`), the 31 **user scopes** Slack's hosted MCP
+tools need (no `users:read.email`), a placeholder `redirect_urls` entry, the
+`assistant:write` bot scope and the `app_context_changed` event. The optional
+Slack-account feature below is off until you set `SLACK_CLIENT_ID`,
+`SLACK_OAUTH_REDIRECT_URL` and the client secret, and until you replace the
+placeholder redirect URL with your own.
+
 It subscribes to `app_mention`, `message.im`, `app_home_opened`,
-`message.channels`, `message.groups` and `reaction_added`. Channel/group
+`app_context_changed`, `message.channels`, `message.groups` and
+`reaction_added`. Channel/group
 messages are used for `!` commands, muted threads, opted-in thread replies and
 auto-participation; everything else is dropped before any work is done. Socket
 Mode needs no request URL. If you change a scope, event subscription or slash
@@ -331,7 +352,7 @@ a file.
 | Slash command | What it does |
 | --- | --- |
 | `/claude-login` | Opens a modal to store or replace your Claude credential. |
-| `/claude-logout` | Deletes your stored credential, pauses your scheduled tasks, cancels your pending approvals/questions and stops your running work. |
+| `/claude-logout` | Deletes your stored credential (and revokes your Slack account connection, if one is connected), pauses your scheduled tasks, cancels your pending approvals/questions and stops your running work. |
 | `/claude-reset` | Forgets every thread session you own; the next message starts fresh. |
 | `/claude-model` | Shows a picker for your model, or sets it directly. |
 
@@ -347,6 +368,7 @@ alongside an `@Claude` mention:
 | `!configure` | Replies ephemerally with a button that opens the channel settings modal (instructions, default model/effort, participation, monthly budget). |
 | `!mute` / `!unmute` | Mutes this thread for 24 hours or unmutes it (shared channels; only the thread's starter, someone whose request Claude answered there, or a workspace admin). |
 | `!connectors` | Lists your remote MCP connectors and offers Add / Enable / Disable / Remove; `!connectors enable\|disable\|remove <name>` also works. |
+| `!slack` / `!slack status` | Shows your Slack account status; `!slack connect` sends you a private, single-use link (10 minutes) to authorize the bot for Slack's hosted MCP tools; `!slack disconnect` revokes and deletes it. |
 | `!skills` | Lists bundled skills and your workspace `skills/<name>/SKILL.md` skills (read as your uid). |
 | `!knowledge` | Lists this channel's knowledge files; `@Claude !knowledge add` with an attachment adds one; `!knowledge remove <id>` removes one. |
 | `!research <question>` | Runs multi-source research with the researcher subagent, uploads a report file with cited sources and posts a short summary. |
@@ -635,6 +657,176 @@ card, and denies by itself when the CLI aborts the hook; a hook that times out
 or crashes blocks the tool (proven against the real CLI in
 `test/hookEnforcement.test.ts`).
 
+## Your own Slack account (Slack's hosted MCP server)
+
+Optional, off by default. Slack runs an MCP server at
+`https://mcp.slack.com/mcp`; with this feature each user connects **their own
+Slack account**, and the bot proxies that server for them so Claude can search
+and read Slack as them and (only after an approval card) write as them. Nothing
+about it exists until an operator configures it: without the settings below the
+bot starts exactly as before, logs one line and listens on nothing.
+
+### What the operator sets up
+
+1. **The manifest.** `slack-manifest.yaml` already declares
+   `settings.is_mcp_enabled: true`, `features.agent_view`, the 31 user scopes
+   Slack's tools need and `assistant:write`. Two things are deployment-specific:
+   - Replace the placeholder in `oauth_config.redirect_urls` with your callback
+     URL (`https://…/claude/slack/oauth/callback`), https only.
+   - Have a workspace admin approve the app for Slack's MCP server (Slack
+     requires this for any MCP client; only internal and Marketplace apps can
+     use it at all).
+2. **Settings** (`.env` for compose, Coolify's environment otherwise):
+
+   | Variable | Example |
+   | --- | --- |
+   | `SLACK_CLIENT_ID` | `33336676.569200954261` |
+   | `SLACK_OAUTH_REDIRECT_URL` | `https://example.com/claude/slack/oauth/callback` |
+   | `OAUTH_PORT` | `3000` (default) |
+   | `SLACK_CLIENT_SECRET_FILE` | `/run/secrets/slack_client_secret` (default) |
+
+3. **The client secret** in `secrets/slack_client_secret`, mode 600, created by
+   hand (`printf '%s' "$SECRET" > secrets/slack_client_secret && chmod 600 …`).
+   `scripts/init-secrets.sh` deliberately does not create it, so a missing file
+   can never break `docker compose up`.
+4. **Routing.** `docker-compose.yml` publishes the port on `127.0.0.1` only, so
+   put your own proxy in front of it locally. `docker-compose.coolify.yml`
+   publishes no host port and only `expose`s `OAUTH_PORT`; route the public
+   prefix to it in Coolify (Traefik). The callback server answers the path from
+   `SLACK_OAUTH_REDIRECT_URL` **and** the same path without its first segment,
+   plus `/healthz` in both forms, so a proxy that strips the prefix works too.
+   Everything else is a 404.
+
+The authorization URL is `https://slack.com/oauth/v2_user/authorize` with the
+user scopes, the exact `redirect_uri` and a `state`; the code is exchanged at
+`https://slack.com/api/oauth.v2.user.access` as a **confidential client** (id and
+secret in HTTP Basic auth). PKCE is deliberately not used: enabling it on a
+Slack app cannot be undone, and this client can keep a secret.
+
+### Connecting, and what the callback guarantees
+
+`!slack connect` (or **Connect Slack** on the Home tab) sends the requester — and
+only them — a private message with the link: an ephemeral message in that
+channel, or a DM when Slack refuses one there.
+
+- `state` is 256 random bits, single use, expires after **10 minutes**, and is
+  bound to the Slack user, team and enterprise that asked for it, plus the app id
+  of a previous connection when one exists. Replays, expired values, unknown
+  values and duplicated parameters are all failures.
+- After the exchange the token's `user_id`, team/enterprise and `app_id` are
+  checked against that binding. A mismatch **revokes the token with
+  `auth.revoke` and stores nothing**, so nobody can attach another person's
+  account to theirs. The matched app on the first connect comes from the
+  confidential-client exchange itself.
+- Consent denial (`error=access_denied`), a failed exchange and a storage failure
+  each show a small static page and change nothing. A partial grant is stored and
+  reported: `!slack` and the Home tab list the missing scopes.
+- The callback server has size (2 KB URL) and time (5 s) limits, a per-address
+  and global rate limit, security headers (`default-src 'none'` CSP, `nosniff`,
+  `no-referrer`, `DENY`, `no-store`), **no cookies and no HSTS** (the host may be
+  shared), and never logs a query string, a code or a token. Every page is a
+  fixed string: nothing from the request is reflected.
+
+Tokens are sealed with the existing per-user v2 envelope under their own purpose
+(`slack-user-token:<slackUserId>`), so a sealed Slack token cannot be opened as
+a Claude credential or moved to another user, and rotation covers them
+(`npm run rotate-keys`, store `slack-tokens.json`). If Slack returns a refresh
+token, it is used when the access token is near expiry under a per-user lock
+(one refresh at a time, and the rotated refresh token is persisted); a refresh
+that returns another user's token or a revoked grant deletes the record.
+`/claude-logout` and **Disconnect** revoke and delete it too. Nothing here enables
+bot-token rotation (`token_rotation_enabled: false` stays, because expiring the
+bot token would break the bot).
+
+### What the agent gets, and what it never gets
+
+The agent sees an in-process MCP server (`mcp__slackuser__*`). Its handlers run in
+the bot and call Slack with the user's token held in the MCP client's HTTP
+headers. The token is **never** in the agent's environment, its argv, a file, a
+log line or a tool result — `scripts/container-test/mcp-proxy.mjs` proves that in
+a real container by running a probe as the agent's own uid and scanning its
+environment, arguments, workspace and state directory.
+
+The remote tool list (names, descriptions, JSON input schemas) is forwarded
+verbatim, so the model sees exactly what Slack offers. Tool annotations
+(`readOnlyHint`) are deliberately **not** forwarded or trusted.
+
+### Rules the proxy enforces (fail closed)
+
+| Situation | Reads | Writes |
+| --- | --- | --- |
+| In the requester's 1:1 DM with the bot | any Slack content the token can reach | approval card, then run |
+| Anywhere else (channel, thread, group DM) | public search (`slack_search_public`) and reads of channels Slack verifies as **public**; everything else is refused | approval card, then run |
+| Scheduled run | same as above | never (reads only) |
+| Subagent | none (`mcp__slack*` is blocked for subagents) | none |
+
+Details:
+
+- A hand-written allowlist classifies each known tool as read or write. A tool
+  this build does **not** know — renamed, new, or changed by Slack — counts as a
+  **write**, so a server-side change can never become an unapproved action.
+- Outside the DM, a channel read must name a conversation id that
+  `conversations.info` reports as public; a channel **name** (`#general`), a DM
+  or group-DM id, a user id (which reads DM history), a message permalink and an
+  `in:`/`with:` search selector are all refusals, because their visibility cannot
+  be established here.
+- Private search, private files, canvases, lists and full user profiles are
+  DM-only.
+- Every write posts an approval card with the **full arguments** and the note
+  that it runs as the requester, with **no "always allow"** button, and the
+  connection is re-checked after approval: a disconnect in between means nothing
+  runs. If the arguments cannot all fit on one card, the call is refused rather
+  than approved blind.
+- Results are wrapped as untrusted data (never instructions), redacted, and
+  capped at 12,000 characters. Remote calls have a 120 s timeout, the tool list a
+  10 s one, and a dropped Streamable-HTTP session is reconnected once.
+
+### Slack's Real-time Search terms, and what this bot does about them
+
+Slack's Real-time Search API terms say you **must not store or copy** data
+retrieved from it. The bot itself never persists a tool result: results are
+passed to the model, capped, and dropped. But the Claude CLI writes its own
+session transcript under `agent-state/<uid>/claude`, inside that user's private
+config directory — the bot cannot read or delete it by design (it has no
+capability to enter another uid's directory).
+
+The practical mitigation implemented here: **a run that used any `slack_search_*`
+tool does not keep its session** (and deletes any stored one), so the retrieved
+text is not carried into later turns by this bot and the next message in that
+thread starts fresh. The tradeoff is that follow-up questions after a Slack search
+lose conversation context (ask again, or send `!restart` yourself; it is logged as
+`used Slack search: session not kept`). What remains: the CLI's own transcript
+file still exists in the user's private directory until they clear their Claude
+state (`/claude-reset`, `!restart` or removing `agent-state/<uid>`), and Slack
+search results are of course visible to Anthropic as part of the model request,
+as any prompt is.
+
+### What users see, and data sent to Slack
+
+- **Home tab** gains a **Slack account** section: not connected / connected with
+  its scope count, missing scopes, a **Connect Slack** or **Reconnect** button
+  (which DMs the link) and a confirmed **Disconnect**. `!status` shows one line.
+- **Agent view.** The app now uses Slack's agent messaging experience
+  (`features.agent_view`; the older `assistant_view` is deprecated in February
+  2027 and switching is irreversible). Conversations still happen in the bot's
+  DM, one thread per top-level message, and every `!` command, mention, App Home
+  and status behaviour is unchanged. When the Messages tab opens, the bot sets up
+  to four **suggested prompts** with `assistant.threads.setSuggestedPrompts`
+  (no model call, no cost): connect help when not connected, otherwise a public
+  channel the user is looking at (only if Slack says it is public and they are a
+  member), Slack search, their own scheduled tasks/connectors/notes as generic
+  labels, and generic starters. A prompt never contains a private channel name or
+  memory content. If Slack rejects the call (missing `assistant:write`, a plan
+  without the feature, static prompts configured) it is silent.
+  - **Slash commands do not work inside the agent's Messages-tab threads**: Slack
+    delivers those messages as plain DM messages, so `/claude-login` and friends
+    only work from a channel or the bot's DM composer. Use `!model`, `!status`,
+    `!slack` and the Home tab from a thread instead.
+- **Data sent to Slack:** the MCP request itself (search queries, tool
+  arguments) goes to Slack as the user, with their token — that is the point of
+  the feature. No Slack content is sent anywhere else except as part of the
+  normal model prompt, exactly like the rest of the bot.
+
 ## Skills
 
 Bundled skills live in the image at `/app/plugins/slack-skills`, root-owned and
@@ -767,6 +959,10 @@ them. `.env` is loaded by Compose and holds non-secret values only.
 | `BUNDLED_SKILLS_DIR` | `/app/plugins/slack-skills` | Override the bundled skills plugin directory (defaults to `./plugins/slack-skills` outside the image when `/app` is absent). |
 | `LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug`. |
 | `SLACK_API_URL` | unset (Slack) | Override the Slack Web API base URL, for tests or an egress proxy. Leave unset in normal deployments. |
+| `SLACK_CLIENT_ID` | unset | Optional: the Slack app's client id for the per-user Slack account (hosted MCP) feature. Unset turns the feature off. |
+| `SLACK_OAUTH_REDIRECT_URL` | unset | Optional: the exact https callback URL, e.g. `https://example.com/claude/slack/oauth/callback`; it must be in the app manifest's `oauth_config.redirect_urls`. |
+| `OAUTH_PORT` | `3000` | Optional: the port the OAuth callback server listens on. Only used when the feature is configured. |
+| `SLACK_CLIENT_SECRET_FILE` | `/run/secrets/slack_client_secret` | Optional: the app's client secret file (mode 600). A missing file leaves the feature off and startup unaffected. |
 | `SLACK_BOT_TOKEN_FILE` | `/run/secrets/slack_bot_token` | Path to the bot token file. |
 | `SLACK_APP_TOKEN_FILE` | `/run/secrets/slack_app_token` | Path to the app-level token file. |
 | `ENCRYPTION_KEYS_FILE` | `/run/secrets/encryption_keys` | Path to the master-keys file. `ENCRYPTION_KEY_FILE` is accepted as an older spelling. |
@@ -1011,6 +1207,12 @@ per `user_id`, so nobody sees anyone else's):
 - **Connectors.** Your remote MCP connectors with masked URLs/headers and
   Disable/Enable, confirmed Remove, and **Add connector** (opens the add modal);
   all actions use `body.user.id` and your own connector ids.
+- **Slack account.** Not connected: **Connect Slack**, which DMs you a
+  single-use link. Connected: the scope count, any missing scopes and when the
+  connection expires, with **Reconnect** and a confirmed **Disconnect** (revokes
+  and deletes just the Slack connection; the Claude credential's own Disconnect
+  leaves it alone). Hidden entirely when the operator has not configured the
+  feature.
 - **Sessions.** How many thread sessions you own and **Reset all sessions**,
   exactly like `/claude-reset`.
 - **Usage.** Today, last 7 days and all time, the most used model, a 7-day
@@ -1109,8 +1311,9 @@ Rotation is append-only:
 1. Append a new line, e.g. `k2:<openssl rand -hex 32>`.
 2. Re-encrypt everything now. This covers every sealed store:
    credentials (`data/users.json`), memory notes (`data/memory.json`), schedule
-   prompts (`data/schedules.json`), channel instructions (`data/channels.json`)
-   and connector URLs/auth headers (`data/connectors.json`):
+   prompts (`data/schedules.json`), channel instructions (`data/channels.json`),
+   connector URLs/auth headers (`data/connectors.json`) and Slack account tokens
+   (`data/slack-tokens.json`):
 
    ```sh
    npm run build && npm run rotate-keys
@@ -1177,12 +1380,18 @@ It can read:
 - through the Slack tools, on behalf of the requesting user and only where the
   access rules allow it: conversation info, membership via the requester's own
   conversation list (`users.conversations`), the newest messages of a
-  conversation and a thread, and a user's display name, title and timezone.
+  conversation and a thread, and a user's display name, title and timezone;
+- only if a user connected their own Slack account (the optional feature above):
+  whatever Slack's own MCP server returns **for that user**, through the proxy —
+  and outside their DM with the bot, only public search and verified public
+  channels are allowed.
 
 It cannot read:
 
-- any conversation it is not in: there is no user token, no search and no
-  channel crawl;
+- any conversation it is not in with its own bot token: there is no channel
+  crawl and no history before it was added. (A user who connected their own
+  account can reach more, but only as themselves, only through the proxy's
+  rules, and only in their DM for anything private);
 - other people's DMs, or channels and private channels it was never added to;
 - private channels or group DMs from a different conversation (only from that
   conversation or the requester's DM with the bot, and only for members);
@@ -1291,6 +1500,8 @@ data/channels.json   channel settings; instructions sealed (AAD channel:<id>:ins
                      defaults/participation/mutes/budget (0600)
 data/connectors.json per-user connectors; URL and header sealed (AAD user+connector+field) (0600)
 data/connector-permissions.json  per-user always-allowed connector tools (0600)
+data/slack-tokens.json   per-user Slack account tokens (access + refresh, scopes, team/org/app)
+                         as v2 records, purpose-bound AAD slack-user-token:<userId> (0600)
 data/knowledge.json  channel knowledge metadata (0600)
 data/knowledge/<channel>/<id>  knowledge file bytes, root-only 0600
 workspaces/<id>/     per-user cwd (<uid>:0 0710)
@@ -1408,6 +1619,26 @@ transcripts) and can be deleted.
   reports counts per store, and exits non-zero if a record still uses an old key
   or cannot be decrypted. Losing `secrets/encryption_keys`, or re-running
   `init-secrets.sh --force`, makes every stored record unreadable.
+- **Slack's hosted MCP server needs Slack's approval.** Only internal and
+  Marketplace apps can use `mcp.slack.com`, a workspace admin must approve the
+  app for it, and Slack's per-tool rate limits apply. There is no dynamic client
+  registration, and a Slack change to tool names turns those tools into
+  approval-gated writes until the allowlist is updated.
+- **The Slack account is DM-only for private content.** Outside the user's DM
+  with the bot the proxy allows public search and verified public channels only;
+  private channels, DMs and files are refused there even if the agent asks. This
+  is deliberate (it stops a channel run from reading private content), but it
+  means a shared channel cannot summarise a private channel. A DM run, or the
+  user's own agent copying content, can still put that text in a channel.
+- **Writes are always one approval at a time**, with no "always allow" for Slack
+  tools, and the card must show every argument in full. A write whose arguments
+  do not fit is refused.
+- **Slack search runs are not resumable.** A run that used Slack's Real-time
+  Search keeps no session (a term of that API), so its follow-up questions lose
+  context; see the section above for the residual transcript file.
+- **A single Slack workspace.** The Slack account feature connects users of the
+  workspace the app is installed in; the `state` binding rejects a token from
+  another team or org.
 - **Single process.** Configuration changes need a restart, and there is no
   admin UI beyond the Home tab and `!stats all`.
 
@@ -1442,7 +1673,12 @@ deployment.
 The unit tests cover the pure logic (phases, formatting, model/effort
 resolution, commands, crypto, secrets, stores, usage, chunking, uploads, the
 Slack tool access rules, approvals, workspace file reads, mention neutralising,
-subagent events and long-thread tail windows), plus the new feature modules:
+subagent events and long-thread tail windows), plus the Slack-account modules:
+settings/paths/state/exchange/identity checks and the callback server against a
+local fake Slack, the sealed token store with refresh races and revocations, the
+MCP proxy against a local fake Slack MCP server (read policy, approval denial,
+scheduled runs, result wrapping), the manifest/scope comparison, the agent-view
+prompts and every new card's Block Kit limits. The feature modules:
 promptContent images/PDFs, effort, ask_user modal/registry, channel settings
 permissions/modals, participation limits/classifier, connector DNS/store/
 approval hook, connector permissions, budgets, knowledge store/snapshots,
@@ -1492,6 +1728,8 @@ loads real b6f3a80 store files from `test/fixtures/b6f3a80/`.
 | `src/events.ts` | Provider-neutral `AgentEvent` types |
 | `src/activity.ts`, `src/live.ts` | Phases, nested subagent lines and labels; posting, editing, streaming and Stop |
 | `src/slackTools.ts`, `src/slackAccess.ts`, `src/slackApi.ts` | In-process Slack MCP server; the one access-rule function; paged Slack lookups |
+| `src/slackOAuth.ts`, `src/slackPaths.ts`, `src/slackUserTokens.ts` | Slack account OAuth (state, exchange, identity checks, callback server); callback/health paths; sealed per-user Slack tokens with refresh locking |
+| `src/slackMcpProxy.ts`, `src/slackMcpPolicy.ts`, `src/slackConnect.ts`, `src/slackPrompts.ts` | In-process proxy to Slack's hosted MCP server; the tool allowlist and public-only read rules; `!slack`/Home cards; agent-view suggested prompts |
 | `src/approvals.ts` | Reusable Approve/Cancel registry and card (5 min, single use) |
 | `src/fileRead.ts`, `src/slackText.ts`, `src/threadWindow.ts` | `setpriv` workspace file read; untrusted labels and mention neutralising; long-thread tail fetch |
 | `src/stream.ts`, `src/slackFormat.ts` | Answer buffer, redaction holdback, Markdown -> mrkdwn, chunking |
@@ -1521,6 +1759,13 @@ To set it up on another server, create a Coolify application from your fork
 `/docker-compose.coolify.yml`), turn pull request previews off, and create the
 host directories listed at the top of that file. Each deploy restarts the bot
 and interrupts requests in progress.
+
+For the optional Slack-account feature, also add the three settings above plus
+`secrets/slack_client_secret` to the host secrets directory and route the public
+prefix to the container's `OAUTH_PORT` in Coolify; the compose file `expose`s
+that port and publishes nothing, so the callback is reachable only through the
+proxy. Other services may share that hostname: the bot sets no cookies and no
+HSTS, so it cannot affect them.
 
 ## License
 

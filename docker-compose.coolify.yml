@@ -2,11 +2,17 @@
 # Same hardening as docker-compose.yml, but state and secrets live at a fixed
 # host path so they survive redeploys. Create it once, owned by root:
 #   /srv/slack-claude-bot/secrets/{slack_bot_token,slack_app_token,encryption_keys}
+#   /srv/slack-claude-bot/secrets/slack_client_secret   (only for Slack's hosted MCP tools)
 #   /srv/slack-claude-bot/{data,workspaces,agent-state}
 # Run only one copy of the bot per Slack app.
 #
 # Every optional non-secret setting is passed through as ${VAR:-}. An empty
 # value means the documented default, never a looser security policy.
+#
+# Slack's hosted MCP server: set SLACK_CLIENT_ID, SLACK_OAUTH_REDIRECT_URL
+# (https, the exact callback URL) and create the slack_client_secret file, then
+# route the URL's path prefix to this container on OAUTH_PORT (default 3000)
+# in Coolify. Without all three the callback server is not started at all.
 services:
   bot:
     build: .
@@ -34,8 +40,19 @@ services:
       - AUTO_CLASSIFIER_MODEL=${AUTO_CLASSIFIER_MODEL:-}
       - BUNDLED_SKILLS_DIR=${BUNDLED_SKILLS_DIR:-}
       - LOG_LEVEL=${LOG_LEVEL:-}
+      # Slack's hosted MCP server (each user's own Slack account). All optional:
+      # the client secret is read from /run/secrets/slack_client_secret and a
+      # missing setting or file leaves the feature off without touching startup.
+      - SLACK_CLIENT_ID=${SLACK_CLIENT_ID:-}
+      - SLACK_OAUTH_REDIRECT_URL=${SLACK_OAUTH_REDIRECT_URL:-}
+      - OAUTH_PORT=${OAUTH_PORT:-}
       # Paths are deliberately fixed by the volumes below; do not let an
       # environment value move data outside them.
+    # The OAuth callback server listens on OAUTH_PORT inside the container only:
+    # Coolify's proxy (Traefik) routes the public path prefix here. No host port
+    # is published, so the callback is reachable only through the proxy.
+    expose:
+      - "${OAUTH_PORT:-3000}"
     volumes:
       - /srv/slack-claude-bot/data:/app/data
       - /srv/slack-claude-bot/workspaces:/app/workspaces
