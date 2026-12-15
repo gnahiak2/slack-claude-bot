@@ -818,3 +818,16 @@ for every secret it reads that way and this must never be used for a deployment.
 Outside Docker the uid split is skipped (`AGENT_UID` is still set, but
 `/usr/local/bin/claude-as-agent` does not exist), so the agent runs as you and
 `agent-state/<uid>/` is just a local directory you own.
+
+## Automatic deployment
+
+`.github/workflows/ci.yml` runs the typecheck, tests, build and Docker build on
+every pull request and every push to `main`. When a push to `main` passes, the
+workflow fast-forwards the `production` branch, and Coolify deploys that branch
+from `docker-compose.coolify.yml`. A failing commit is never deployed.
+
+To set it up on another server, create a Coolify application from your fork
+(branch `production`, build pack Docker Compose, file
+`/docker-compose.coolify.yml`), turn pull request previews off, and create the
+host directories listed at the top of that file. Each deploy restarts the bot
+and interrupts requests in progress.
