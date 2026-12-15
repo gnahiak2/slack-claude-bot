@@ -82,6 +82,7 @@ test("logout: deletes the credential, pauses schedules, denies approvals and sto
       deniedApprovals: 1,
       stoppedRuns: 1,
       cancelledQueued: 1,
+      slackRemoved: false,
     });
     await assert.rejects(() => queued);
     blocker.controller.abort();

@@ -15,6 +15,8 @@ export interface LogoutResult {
   deniedApprovals: number;
   stoppedRuns: number;
   cancelledQueued: number;
+  /** True when the user's Slack account connection was revoked and deleted. */
+  slackRemoved: boolean;
 }
 
 export async function logoutUser(args: {
@@ -25,6 +27,8 @@ export async function logoutUser(args: {
   runs: RunRegistry;
   /** Queue of runs waiting for a slot (their entries are dropped too). */
   queue?: { cancelUser(userId: string): number } | undefined;
+  /** Revokes and deletes the user's Slack account connection, when connected. */
+  slack?: { disconnect(userId: string): Promise<{ revoked: boolean; removed: boolean }> } | undefined;
 }): Promise<LogoutResult> {
   const removedCredential = await args.users.deleteToken(args.userId).catch(() => false);
   const pausedSchedules = await args.schedules
@@ -35,11 +39,19 @@ export async function logoutUser(args: {
   // credential is gone. Active runs are aborted by the registry.
   const cancelledQueued = args.queue?.cancelUser(args.userId) ?? 0;
   const stoppedRuns = args.runs.stopAllForUser(args.userId);
+  // A logged-out user is not left with a live Slack grant: revoke it too.
+  const slackRemoved = args.slack
+    ? await args.slack
+        .disconnect(args.userId)
+        .then((result) => result.removed)
+        .catch(() => false)
+    : false;
   return {
     removedCredential,
     pausedSchedules,
     deniedApprovals,
     stoppedRuns,
     cancelledQueued,
+    slackRemoved,
   };
 }

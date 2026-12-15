@@ -30,7 +30,7 @@ import {
 } from "./logging.js";
 import { QueuedNoticeTracker } from "./queuedNotice.js";
 import { RunQueue } from "./runQueue.js";
-import { MemoryStore } from "./memory.js";
+import { MemoryStore, personalScope } from "./memory.js";
 import { registerModalHandlers } from "./modalHandlers.js";
 import {
   AutoRateLimiter,
@@ -55,10 +55,28 @@ import {
   notifyScheduleInterrupted,
 } from "./scheduledRunner.js";
 import { Scheduler, ScheduleStore } from "./schedules.js";
-import { loadRuntimeSecrets } from "./secrets.js";
+import { loadRuntimeSecrets, loadOptionalSecret } from "./secrets.js";
 import { SerialQueue } from "./serialQueue.js";
 import { shutdownRuntime } from "./shutdown.js";
 import { registerAllowedUserGate } from "./slackGate.js";
+import {
+  OAuthStateStore,
+  authorizeUrl,
+  createOAuthCallbackServer,
+  refreshUserToken,
+  resolveSlackOAuthConfig,
+  revokeUserToken,
+} from "./slackOAuth.js";
+import { SlackUserTokenStore } from "./slackUserTokens.js";
+import { createSlackMcpProxy } from "./slackMcpProxy.js";
+import { SlackAccessLookup } from "./slackApi.js";
+import { checkChannelAccess } from "./slackAccess.js";
+import type { SlackAccountDeps } from "./commandRuntime.js";
+import {
+  contextChannelId,
+  publishSuggestedPrompts,
+  suggestedPrompts,
+} from "./slackPrompts.js";
 import { registerSlashCommands } from "./slashCommands.js";
 import { postInThread } from "./slackNotify.js";
 import { SessionStore, UserStore, isSafeSlackId } from "./store.js";
@@ -80,6 +98,7 @@ const FILES = {
   connectors: "connectors.json",
   connectorPermissions: "connector-permissions.json",
   knowledge: "knowledge.json",
+  slackTokens: "slack-tokens.json",
 } as const;
 
 installUnhandledRejectionHandler();
@@ -147,6 +166,25 @@ async function main(): Promise<void> {
       : "secrets: Slack tokens and master keys read from secret files",
   );
 
+  // Slack's hosted MCP server (per-user Slack accounts) is optional. A missing
+  // setting, or a client secret file that cannot be read, only turns the
+  // feature off: it never fails startup.
+  let slackClientSecret: string | null = null;
+  try {
+    slackClientSecret = await loadOptionalSecret("SLACK_CLIENT_SECRET", { log });
+  } catch (err) {
+    log(`slack oauth: slack_client_secret could not be used: ${publicErrorText(err)}`);
+  }
+  const slackOAuth = resolveSlackOAuthConfig({
+    env: process.env,
+    clientSecret: slackClientSecret,
+  });
+  log(
+    slackOAuth.enabled
+      ? `slack oauth: Slack hosted-MCP tools enabled (port=${slackOAuth.config.port}, paths=${slackOAuth.config.paths.acceptedCallbackPaths.join(", ")}, health=${slackOAuth.config.paths.healthPaths.join(", ")})`
+      : `slack oauth: ${slackOAuth.reason}`,
+  );
+
   const agentPaths = await prepareRuntimeDirs({
     dataDir,
     workspacesDir,
@@ -181,6 +219,15 @@ async function main(): Promise<void> {
   const knowledge = new KnowledgeStore(file(FILES.knowledge), path.join(dataDir, "knowledge"), {
     log,
   });
+  const slackTokens = new SlackUserTokenStore(file(FILES.slackTokens), secrets.keys, {
+    log,
+    ...(slackOAuth.enabled
+      ? {
+          refresh: (refreshToken: string) =>
+            refreshUserToken({ config: slackOAuth.config, refreshToken }),
+        }
+      : {}),
+  });
   const replies = new ReplyRegistry();
   await Promise.all([
     users.init(),
@@ -195,6 +242,7 @@ async function main(): Promise<void> {
     connectors.init(),
     connectorPermissions.init(),
     knowledge.init(),
+    slackTokens.init(),
   ]);
 
   const prunedSessions = await sessions.pruneUnused().catch((err: unknown) => {
@@ -257,6 +305,160 @@ async function main(): Promise<void> {
     enterpriseId: botEnterpriseId,
   });
 
+  // -- Slack's hosted MCP server (each user's own Slack account) ------------
+
+  const slackStates = new OAuthStateStore();
+
+  /** A usable token for one user, refreshed under the store's per-user lock. */
+  const freshSlackToken = async (userId: string) => {
+    const fresh = await slackTokens.ensureFresh(userId);
+    return fresh.ok ? fresh.bundle : null;
+  };
+
+  const slackAccount: SlackAccountDeps = {
+    enabled: slackOAuth.enabled,
+    status: (userId) => slackTokens.status(userId),
+    createConnectUrl: async (userId) => {
+      if (!slackOAuth.enabled) return null;
+      const identity = botIdentity();
+      const existing = await freshSlackToken(userId);
+      const { state } = slackStates.issue({
+        userId,
+        teamId: identity.teamId,
+        enterpriseId: identity.enterpriseId,
+        ...(existing?.appId ? { appId: existing.appId } : {}),
+      });
+      return authorizeUrl(slackOAuth.config, state);
+    },
+    disconnect: async (userId) => {
+      // Prefer a usable (possibly refreshed) token so revocation actually works.
+      const bundle = (await freshSlackToken(userId)) ?? (await slackTokens.get(userId));
+      const removed = await slackTokens.delete(userId);
+      const revoked = bundle ? await revokeUserToken({ token: bundle.accessToken }) : false;
+      log(
+        `slack oauth: disconnected user=${userId} (revoked=${revoked}, existed=${removed})`,
+      );
+      return { revoked, removed };
+    },
+  };
+
+  /** Per-run proxy to Slack's MCP server; null when the user has not connected. */
+  const makeSlackMcp = async (args: {
+    userId: string;
+    channel: string;
+    threadTs: string;
+    inRequesterDm: boolean;
+    scheduled: boolean;
+    signal: AbortSignal;
+    client: typeof client;
+    approvals: ApprovalRegistry;
+    facts: (channelId: string) => Promise<"public" | "private" | "mpim" | "im" | null>;
+    log: (message: string) => void;
+  }) => {
+    if (!slackOAuth.enabled) return null;
+    if (!slackTokens.has(args.userId)) return null;
+    return createSlackMcpProxy({
+      client: args.client,
+      approvals: args.approvals,
+      tokens: { get: freshSlackToken },
+      userId: args.userId,
+      channel: args.channel,
+      threadTs: args.threadTs,
+      inRequesterDm: args.inRequesterDm,
+      scheduled: args.scheduled,
+      signal: args.signal,
+      facts: args.facts,
+      log: args.log,
+    });
+  };
+
+  /**
+   * Suggested prompts for the agent view, from local state only (no model
+   * call). The context channel is used only when Slack says the user is looking
+   * at a public channel they are a member of.
+   */
+  const contextChannelByUser = new Map<string, string>();
+
+  async function refreshSuggestedPrompts(args: {
+    userId: string;
+    channelId: string;
+    contextChannelId: string | null;
+  }): Promise<void> {
+    const channel =
+      args.contextChannelId ?? contextChannelByUser.get(args.userId) ?? null;
+    if (args.contextChannelId !== null) {
+      // Remember it for the next open, which may not carry a context.
+      if (contextChannelByUser.size > 5_000) contextChannelByUser.clear();
+      contextChannelByUser.set(args.userId, args.contextChannelId);
+    }
+    let contextChannel: { id: string; name: string } | null = null;
+    if (channel !== null && /^[CG][A-Z0-9]{1,31}$/.test(channel)) {
+      const identity = botIdentity();
+      const lookup = new SlackAccessLookup(client, {
+        teamId: identity.teamId,
+        enterpriseId: identity.enterpriseId,
+      });
+      try {
+        const decision = await checkChannelAccess(
+          {
+            userId: args.userId,
+            channel: args.channelId,
+            channelType: "im",
+          },
+          { channel, requireMembership: true },
+          lookup,
+        );
+        if (decision.allowed && decision.kind === "public") {
+          const facts = await lookup.facts(channel);
+          contextChannel = { id: channel, name: facts.name ?? channel };
+        }
+      } catch {
+        contextChannel = null;
+      }
+    }
+
+    const slackStatus = slackOAuth.enabled
+      ? await slackTokens.status(args.userId).catch(() => null)
+      : null;
+    let scheduleCount = 0;
+    let connectorCount = 0;
+    let memoryNotes = 0;
+    try {
+      scheduleCount = (await schedules.listForUser(args.userId)).length;
+    } catch {
+      scheduleCount = 0;
+    }
+    try {
+      connectorCount = (await connectors.list(args.userId)).length;
+    } catch {
+      connectorCount = 0;
+    }
+    try {
+      memoryNotes = (await memory.list(personalScope(args.userId))).entries.length;
+    } catch {
+      memoryNotes = 0;
+    }
+
+    const prompts = suggestedPrompts({
+      slackEnabled: slackOAuth.enabled,
+      slackConnected: slackStatus?.state === "connected",
+      slackScopesComplete:
+        slackStatus?.state === "connected" && slackStatus.missingScopes.length === 0,
+      schedules: scheduleCount,
+      connectors: connectorCount,
+      memoryNotes,
+      contextChannel,
+    });
+
+    await publishSuggestedPrompts({
+      client,
+      channelId: args.channelId,
+      prompts,
+      title: "Try one of these",
+      log,
+    });
+  }
+
   const queue = new SerialQueue();
   let scheduler: Scheduler | null = null;
 
@@ -314,6 +516,7 @@ async function main(): Promise<void> {
     replies,
     interactiveTimeoutMs,
     scheduledTimeoutMs,
+    slackMcp: makeSlackMcp,
   });
 
   const runtime = new CommandRuntime({
@@ -349,6 +552,7 @@ async function main(): Promise<void> {
     enqueueRun,
     runService,
     cancelQueuedRuns: (key) => runQueue.cancelKey(key),
+    slack: slackAccount,
   });
 
   const scheduledRunner = createScheduledRunner({
@@ -466,6 +670,12 @@ async function main(): Promise<void> {
     schedulerRefresh: () => scheduler?.refresh(),
     botIdentity,
     runQueue,
+    slack: slackAccount,
+    onMessagesTabOpened: (args) => {
+      void refreshSuggestedPrompts(args).catch((err: unknown) => {
+        log(`suggested prompts failed for user=${args.userId}: ${publicErrorText(err)}`);
+      });
+    },
     log,
   });
   registerSlashCommands({
@@ -482,6 +692,7 @@ async function main(): Promise<void> {
     modelPolicy,
     schedulerRefresh: () => scheduler?.refresh(),
     runQueue,
+    slack: slackAccount,
     log,
   });
   registerModalHandlers({ app, client, runtime, approvals, log });
@@ -683,6 +894,17 @@ async function main(): Promise<void> {
     });
   });
 
+  // Agent view: what the user is looking at. Used only to mention a public
+  // channel they are a member of in the suggested prompts.
+  app.event("app_context_changed", async ({ event }) => {
+    const payload = event as unknown as { user?: string; context?: unknown };
+    if (!payload.user || !isSafeSlackId(payload.user)) return;
+    const channel = contextChannelId(payload.context);
+    if (channel === null) return;
+    if (contextChannelByUser.size > 5_000) contextChannelByUser.clear();
+    contextChannelByUser.set(payload.user, channel);
+  });
+
   app.event("reaction_added", async ({ event }) => {
     const reaction = event as unknown as {
       user?: string;
@@ -787,6 +1009,29 @@ async function main(): Promise<void> {
     log(`auth.test failed: ${publicErrorText(err)}`);
   }
 
+  // The OAuth callback server starts only when the feature is configured, after
+  // Bolt is connected, so no callback can arrive before the bot knows its own
+  // team/enterprise. A port that cannot be bound disables the feature rather
+  // than the bot.
+  let oauthServer: ReturnType<typeof createOAuthCallbackServer> | null = null;
+  if (slackOAuth.enabled) {
+    try {
+      oauthServer = createOAuthCallbackServer({
+        config: slackOAuth.config,
+        states: slackStates,
+        onConnected: async ({ binding, token }) => {
+          await slackTokens.set(binding.userId, token);
+        },
+        log,
+      });
+      await oauthServer.listen();
+      log(`slack oauth: callback server listening on port ${slackOAuth.config.port}`);
+    } catch (err) {
+      log(`slack oauth: callback server could not start: ${publicErrorText(err)}`);
+      oauthServer = null;
+    }
+  }
+
   if (schedulesEnabled) {
     try {
       await scheduler.start();
@@ -812,6 +1057,7 @@ async function main(): Promise<void> {
     queuedNotices.stop();
     const cancelledQueued = runQueue.cancelAll();
     if (cancelledQueued > 0) log(`shutdown: cancelled ${cancelledQueued} queued run(s)`);
+    if (oauthServer) await oauthServer.close().catch(() => undefined);
     try {
       await shutdownRuntime({
         approvals,

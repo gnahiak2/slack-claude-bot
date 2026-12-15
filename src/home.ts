@@ -31,6 +31,7 @@ import { modelDisplayName, modelSelectElement, type ModelPolicy } from "./models
 import type { MemoryEntry } from "./memory.js";
 import { redact } from "./redact.js";
 import { describe, type Schedule } from "./schedules.js";
+import { type SlackAccountState, slackAccountBlocks } from "./slackConnect.js";
 import {
   usageBlocks,
   type FooterMode,
@@ -144,6 +145,8 @@ export interface HomeState {
   effort?: { current: EffortLevel | null; usingDefault: boolean };
   /** This user's connectors, with masked URLs/headers only. */
   connectors?: readonly ConnectorSummary[];
+  /** The user's Slack account (Slack's hosted MCP tools), when enabled. */
+  slack?: SlackAccountState;
 }
 
 // ---------------------------------------------------------------------------
@@ -542,6 +545,15 @@ function connectorBlocks(state: HomeState): types.KnownBlock[] {
   return blocks;
 }
 
+function slackBlocks(state: HomeState): types.KnownBlock[] {
+  if (state.slack === undefined) return [];
+  try {
+    return slackAccountBlocks(state.slack);
+  } catch {
+    return [];
+  }
+}
+
 function sessionsBlocks(state: HomeState): types.KnownBlock[] {
   const count = Math.max(0, Math.trunc(state.sessions));
   return [
@@ -571,7 +583,7 @@ function helpBlocks(): types.KnownBlock[] {
         "`!memory` / `!memory forget <id>` / `!memory clear` · " +
         "`!tasks` / `!tasks pause|resume|delete <id>` · `!connectors` · `!skills` · " +
         "`!knowledge` · `!research <question>` · `!status` · `!restart` · `!fork <prompt>` · " +
-        "`!mute` / `!unmute`.",
+        "`!slack` / `!slack connect` / `!slack disconnect` · `!mute` / `!unmute`.",
     ),
   ];
 }
@@ -597,6 +609,7 @@ export function homeView(state: HomeState): types.KnownBlock[] {
   add(() => effortBlocks(state));
   add(() => sessionsBlocks(state));
   add(() => connectorBlocks(state));
+  add(() => slackBlocks(state));
   add(() =>
     state.usage === undefined
       ? []

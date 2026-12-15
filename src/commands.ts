@@ -33,6 +33,8 @@ export type BangCommand =
   | { kind: "unmute" }
   /** `argument` is "" or `enable|disable|remove <name>`. */
   | { kind: "connectors"; argument: string }
+  /** `argument` is "" (status), `connect` or `disconnect`. */
+  | { kind: "slack"; argument: string }
   | { kind: "skills" }
   /** `argument` is "" (list), `add` (with attachment), or `remove <id>`. */
   | { kind: "knowledge"; argument: string }
@@ -75,6 +77,7 @@ const CONFIGURE_PATTERN = /^!configure$/i;
 const MUTE_PATTERN = /^!mute$/i;
 const UNMUTE_PATTERN = /^!unmute$/i;
 const CONNECTORS_PATTERN = /^!connectors(?:\s+([\s\S]*))?$/i;
+const SLACK_PATTERN = /^!slack(?:\s+([\s\S]*))?$/i;
 const SKILLS_PATTERN = /^!skills$/i;
 const KNOWLEDGE_PATTERN = /^!knowledge(?:\s+([\s\S]*))?$/i;
 const RESEARCH_PATTERN = /^!research(?:\s+([\s\S]*))?$/i;
@@ -132,6 +135,11 @@ export function parseBangCommand(
   const connectors = CONNECTORS_PATTERN.exec(normalized);
   if (connectors) {
     return { kind: "connectors", argument: (connectors[1] ?? "").trim() };
+  }
+
+  const slack = SLACK_PATTERN.exec(normalized);
+  if (slack) {
+    return { kind: "slack", argument: (slack[1] ?? "").trim() };
   }
 
   const knowledge = KNOWLEDGE_PATTERN.exec(normalized);

@@ -102,6 +102,13 @@ import type { ReplyRegistry } from "./replyRegistry.js";
 import type { RunPromptArgs, RunPromptResult, RunService } from "./runService.js";
 import type { ScheduleStore } from "./schedules.js";
 import { SlackAccessLookup } from "./slackApi.js";
+import {
+  type SlackAccountState,
+  slackCommandReply,
+  slackConnectMessage,
+  slackStatusLine,
+} from "./slackConnect.js";
+import type { SlackTokenStatus } from "./slackUserTokens.js";
 import { listBundledSkills, listUserSkills, skillsListText } from "./skills.js";
 import {
   canSeeWorkspaceStats,
@@ -165,6 +172,18 @@ export interface CommandRuntimeDeps {
   /** Drops queued (not yet started) runs for one thread key. */
   cancelQueuedRuns?: ((key: string) => number) | undefined;
   runService?: Pick<RunService, "runPrompt"> | undefined;
+  /** The user's own Slack account for Slack's hosted MCP tools. */
+  slack?: SlackAccountDeps | undefined;
+}
+
+/** Wiring for `!slack` and the Home section, owned by index.ts. */
+export interface SlackAccountDeps {
+  /** False when the operator did not configure the OAuth settings. */
+  enabled: boolean;
+  status(userId: string): Promise<SlackTokenStatus>;
+  /** Issue a single-use state and return the authorization URL, or null. */
+  createConnectUrl(userId: string): Promise<string | null>;
+  disconnect(userId: string): Promise<{ revoked: boolean; removed: boolean }>;
 }
 
 export interface CommandContext {
@@ -320,6 +339,19 @@ export class CommandRuntime {
         this.deps.log(`could not read schedules for Home user=${userId}: ${publicErrorText(err)}`);
       }
 
+      let slack: SlackAccountState | undefined;
+      if (this.deps.slack) {
+        try {
+          slack = {
+            enabled: this.deps.slack.enabled,
+            status: await this.deps.slack.status(userId),
+          };
+        } catch (err) {
+          this.deps.log(`could not read the Slack account for Home user=${userId}: ${publicErrorText(err)}`);
+          slack = undefined;
+        }
+      }
+
       const blocks = homeView({
         userId,
         credential,
@@ -335,6 +367,7 @@ export class CommandRuntime {
         schedules: userSchedules,
         effort: { current: savedEffort, usingDefault: savedEffort === null },
         ...(connectors ? { connectors } : {}),
+        ...(slack ? { slack } : {}),
       });
 
       await client.views.publish({
@@ -385,6 +418,9 @@ export class CommandRuntime {
         return { status: "done" };
       case "connectors":
         await this.connectorsCommand(context, command.argument);
+        return { status: "done" };
+      case "slack":
+        await this.slackCommand(context, command.argument);
         return { status: "done" };
       case "skills":
         await this.skillsCommand(context);
@@ -1846,6 +1882,18 @@ export class CommandRuntime {
       `• Context: ${session ? "active thread session — your next message continues it" : "new session — your next message starts fresh"}`,
       `• ${connectorsLine}`,
     ];
+    if (this.deps.slack) {
+      try {
+        lines.push(
+          `• ${slackStatusLine({
+            enabled: this.deps.slack.enabled,
+            status: await this.deps.slack.status(userId),
+          })}`,
+        );
+      } catch {
+        lines.push("• Slack account: unavailable");
+      }
+    }
     if (this.deps.budget) {
       try {
         const personal = await this.deps.budget.snapshot(userBudgetScope(userId));
@@ -1861,6 +1909,108 @@ export class CommandRuntime {
       }
     }
     await this.replyEphemeral({ channel, threadTs, userId, text: lines.join("\n") });
+  }
+
+  // -- !slack ---------------------------------------------------------------
+
+  private async slackCommand(context: CommandContext, argument: string): Promise<void> {
+    if (!(await this.guard(context))) return;
+    const { channel, threadTs, userId } = context;
+    const slack = this.deps.slack;
+    const verb = argument.trim().toLowerCase();
+
+    if (!slack || !slack.enabled) {
+      await this.replyEphemeral({
+        channel,
+        threadTs,
+        userId,
+        text: "Slack's hosted MCP tools are not configured on this deployment.",
+      });
+      return;
+    }
+
+    if (verb === "connect") {
+      const url = await slack.createConnectUrl(userId).catch((err: unknown) => {
+        this.deps.log(`could not create a Slack connect link for user=${userId}: ${publicErrorText(err)}`);
+        return null;
+      });
+      const message = slackConnectMessage(url ?? "");
+      if (url === null) {
+        await this.replyEphemeral({ channel, threadTs, userId, ...message });
+        return;
+      }
+      // Only the requester may see the link: ephemeral in this conversation, or
+      // the bot's DM with them when Slack refuses an ephemeral message here.
+      try {
+        await this.deps.client.chat.postEphemeral({
+          channel,
+          user: userId,
+          thread_ts: threadTs,
+          text: message.text,
+          blocks: message.blocks,
+        });
+        return;
+      } catch (err) {
+        this.deps.log(`ephemeral Slack connect link failed, falling back to DM: ${publicErrorText(err)}`);
+      }
+      try {
+        const opened = await this.deps.client.conversations.open({ users: userId });
+        const dm = opened.channel?.id;
+        if (dm) {
+          await this.deps.client.chat.postMessage({ channel: dm, text: message.text, blocks: message.blocks });
+        }
+      } catch (err) {
+        this.deps.log(`could not send the Slack connect link to user=${userId}: ${publicErrorText(err)}`);
+      }
+      return;
+    }
+
+    if (verb === "disconnect") {
+      const result = await slack.disconnect(userId).catch((err: unknown) => {
+        this.deps.log(`could not disconnect Slack for user=${userId}: ${publicErrorText(err)}`);
+        return null;
+      });
+      await this.replyEphemeral({
+        channel,
+        threadTs,
+        userId,
+        text:
+          result === null
+            ? ":warning: I couldn't revoke your Slack connection. Try again, or disconnect from the Home tab."
+            : result.removed
+              ? ":white_check_mark: Your Slack connection was revoked and deleted."
+              : "You had no Slack connection stored.",
+      });
+      await this.publishHome(userId);
+      return;
+    }
+
+    if (verb.length > 0 && verb !== "status") {
+      await this.replyEphemeral({
+        channel,
+        threadTs,
+        userId,
+        text: "Use `!slack`, `!slack status`, `!slack connect` or `!slack disconnect`.",
+      });
+      return;
+    }
+
+    const status = await slack.status(userId).catch(() => null);
+    if (status === null) {
+      await this.replyEphemeral({
+        channel,
+        threadTs,
+        userId,
+        text: ":warning: I couldn't read your Slack connection.",
+      });
+      return;
+    }
+    await this.replyEphemeral({
+      channel,
+      threadTs,
+      userId,
+      ...slackCommandReply({ enabled: true, status }),
+    });
   }
 
   // -- !restart -------------------------------------------------------------

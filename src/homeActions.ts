@@ -21,6 +21,13 @@ import {
   connectorResultView,
   parseConnectorModal,
 } from "./connectorViews.js";
+import type { SlackAccountDeps } from "./commandRuntime.js";
+import {
+  HOME_SLACK_CONNECT_ACTION_ID,
+  HOME_SLACK_DISCONNECT_ACTION_ID,
+  slackConnectMessage,
+} from "./slackConnect.js";
+import { contextChannelId } from "./slackPrompts.js";
 import {
   HOME_CONNECTOR_ADD_ACTION_ID,
   HOME_CONNECTOR_REMOVE_ACTION_ID,
@@ -64,6 +71,15 @@ export interface HomeActionsDeps {
   botIdentity: () => { userId: string; teamId: string; enterpriseId: string };
   /** Shared capacity queue: disconnect drops this user's queued runs. */
   runQueue?: { cancelUser(userId: string): number } | undefined;
+  /** The user's own Slack account; omitted when the feature is off. */
+  slack?: SlackAccountDeps | undefined;
+  /**
+   * Called when a user opens the Messages tab (agent view). The caller sets the
+   * suggested prompts; failures must be swallowed there.
+   */
+  onMessagesTabOpened?: (
+    args: { userId: string; channelId: string; contextChannelId: string | null },
+  ) => void;
   log: (message: string) => void;
 }
 
@@ -81,8 +97,27 @@ export function registerHomeActions(deps: HomeActionsDeps): void {
   const { app, client, runtime, users, sessions, schedules, memory, log } = deps;
 
   app.event("app_home_opened", async ({ event }) => {
-    const opened = event as unknown as { user?: string; tab?: string };
-    if (opened.user) await runtime.publishHome(opened.user);
+    const opened = event as unknown as {
+      user?: string;
+      tab?: string;
+      channel?: string;
+      context?: unknown;
+    };
+    if (!opened.user) return;
+    if (opened.tab === "messages") {
+      // Agent view: this is how Slack tells us the Messages tab opened (it
+      // replaces assistant_thread_started). Suggested prompts only; the Home
+      // tab is not republished for this tab.
+      if (deps.onMessagesTabOpened && opened.channel) {
+        deps.onMessagesTabOpened({
+          userId: opened.user,
+          channelId: opened.channel,
+          contextChannelId: contextChannelId(opened.context),
+        });
+      }
+      return;
+    }
+    await runtime.publishHome(opened.user);
   });
 
   app.action(HOME_CONNECT_ACTION_ID, async ({ ack, body, client: actionClient }) => {
@@ -111,6 +146,8 @@ export function registerHomeActions(deps: HomeActionsDeps): void {
       approvals: deps.approvals,
       runs: deps.runs,
       ...(deps.runQueue ? { queue: deps.runQueue } : {}),
+      // The Claude credential goes; a connected Slack account is a separate
+      // thing and stays until its own Disconnect or /claude-logout.
     });
     if (result.pausedSchedules > 0) deps.schedulerRefresh();
     log(
@@ -274,6 +311,49 @@ export function registerHomeActions(deps: HomeActionsDeps): void {
       selected,
       respond as unknown as (message: Record<string, unknown>) => Promise<unknown>,
     );
+  });
+
+  // -- Slack account (hosted MCP tools) -------------------------------------
+
+  /** The Connect link is private by construction: it goes to the bot's DM. */
+  async function sendSlackConnectLink(userId: string): Promise<void> {
+    const slack = deps.slack;
+    if (!slack || !slack.enabled) return;
+    const url = await slack.createConnectUrl(userId).catch((err: unknown) => {
+      log(`could not create a Slack connect link for user=${userId}: ${publicErrorText(err)}`);
+      return null;
+    });
+    const message = slackConnectMessage(url ?? "");
+    try {
+      const opened = await client.conversations.open({ users: userId });
+      const dm = opened.channel?.id;
+      if (!dm) return;
+      await client.chat.postMessage({ channel: dm, text: message.text, blocks: message.blocks });
+      log(`Slack connect link sent to user=${userId} (DM)`);
+    } catch (err) {
+      log(`could not DM the Slack connect link to user=${userId}: ${publicErrorText(err)}`);
+    }
+  }
+
+  app.action(HOME_SLACK_CONNECT_ACTION_ID, async ({ ack, body }) => {
+    await ack();
+    const userId = homeActor(body);
+    if (!userId) return;
+    await sendSlackConnectLink(userId);
+  });
+
+  app.action(HOME_SLACK_DISCONNECT_ACTION_ID, async ({ ack, body }) => {
+    await ack();
+    const userId = homeActor(body);
+    if (!userId || !deps.slack) return;
+    const result = await deps.slack.disconnect(userId).catch((err: unknown) => {
+      log(`could not disconnect Slack from App Home for user=${userId}: ${publicErrorText(err)}`);
+      return null;
+    });
+    log(
+      `Slack disconnect from App Home for user=${userId} (revoked=${result?.revoked ?? false}, removed=${result?.removed ?? false})`,
+    );
+    await runtime.publishHome(userId);
   });
 
   // -- connectors UI --------------------------------------------------------

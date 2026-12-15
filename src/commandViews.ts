@@ -32,6 +32,7 @@ export const HELP_TEXT = [
   "• `!configure` — open this channel's settings modal from a button (instructions, default model/effort, participation, monthly budget); by default only a workspace admin can change the instructions",
   "• `!mute` / `!unmute` — mute or unmute this thread for 24 hours (thread starter, someone Claude answered there, or an admin)",
   "• `!connectors` — list, add, enable, disable and remove your remote MCP connectors",
+  "• `!slack` / `!slack status` — your Slack account for Slack's hosted MCP tools; `!slack connect` sends you a private link; `!slack disconnect` revokes and deletes it",
   "• `!skills` — list bundled skills and skills in your workspace (`skills/<name>/SKILL.md`)",
   "• `!knowledge` — list this channel's knowledge files; `!knowledge add` with an attachment adds one; `!knowledge remove <id>` removes one",
   "• `!research <question>` — multi-source research with cited sources: a report file plus a short summary",

@@ -28,6 +28,7 @@ import {
   type ModelPolicy,
 } from "./models.js";
 import type { RunRegistry } from "./live.js";
+import type { SlackAccountDeps } from "./commandRuntime.js";
 import { logoutUser } from "./logout.js";
 import type { PrefsStore } from "./prefs.js";
 import type { ScheduleStore } from "./schedules.js";
@@ -50,6 +51,8 @@ export interface SlashCommandsDeps {
   schedulerRefresh: () => void;
   /** Shared capacity queue: logout drops this user's queued runs. */
   runQueue?: { cancelUser(userId: string): number } | undefined;
+  /** The user's own Slack account: logout revokes and deletes it too. */
+  slack?: SlackAccountDeps | undefined;
   log: (message: string) => void;
 }
 
@@ -108,6 +111,7 @@ export function registerSlashCommands(deps: SlashCommandsDeps): void {
       approvals: deps.approvals,
       runs: deps.runs,
       ...(deps.runQueue ? { queue: deps.runQueue } : {}),
+      ...(deps.slack ? { slack: deps.slack } : {}),
     });
     if (result.pausedSchedules > 0) deps.schedulerRefresh();
     const lines: string[] = [
@@ -115,6 +119,9 @@ export function registerSlashCommands(deps: SlashCommandsDeps): void {
         ? ":wave: Your stored Claude credential has been deleted."
         : "You don't have a stored Claude credential.",
     ];
+    if (result.slackRemoved) {
+      lines.push(":disconnect: Your Slack account connection was revoked and deleted too.");
+    }
     if (result.pausedSchedules > 0) {
       lines.push(
         `:pause_button: Paused ${result.pausedSchedules} of your scheduled task(s). Resume them with \`!tasks resume <id>\` after connecting again.`,
