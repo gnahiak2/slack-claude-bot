@@ -3,13 +3,17 @@
 #
 #   scripts/container-test/upgrade.sh
 #
-# 1. seeds data/, workspaces/ and agent-state/ with the origin/main image
+# The baseline is the release that is live right now, `origin/production` (the
+# ref Coolify deploys), not `origin/main`: on a push to main the two are the
+# same commit, and upgrading from yourself proves nothing.
+#
+# 1. seeds data/, workspaces/ and agent-state/ with the origin/production image
 #    (already after the 094d728 migration);
 # 2. checks that the new image loads those stores, decrypts credentials and
 #    keeps per-user owners, then starts it with the docker-compose.coolify.yml
 #    options until Slack rejects the fake tokens;
-# 3. starts the origin/main image on the same data again and reports exactly
-#    what a rollback would hit.
+# 3. starts the origin/production image on the same data again and reports
+#    exactly what a rollback would hit.
 #
 # Uses only throw-away images/volumes under a temporary directory. It never
 # touches the live bot, its volumes or /srv/slack-claude-bot.
@@ -17,8 +21,8 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 NEW_IMAGE="${NEW_IMAGE:-slack-claude-bot:release-test}"
-OLD_IMAGE="${OLD_IMAGE:-slack-claude-bot:origin-main-test}"
-OLD_REF="${OLD_REF:-origin/main}"
+OLD_IMAGE="${OLD_IMAGE:-slack-claude-bot:production-baseline-test}"
+OLD_REF="${OLD_REF:-origin/production}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/scb-upgrade.XXXXXX")"
 OLD_SRC="$(mktemp -d "${TMPDIR:-/tmp}/scb-upgrade-src.XXXXXX")"
 NAMES="scb-upgrade-seed scb-upgrade-check-new scb-upgrade-new scb-upgrade-check-old scb-upgrade-old scb-upgrade-old-newenv"
@@ -38,7 +42,21 @@ if ! docker image inspect "$NEW_IMAGE" >/dev/null 2>&1; then
     docker build -q -t "$NEW_IMAGE" "$ROOT" >/dev/null
 fi
 
-echo "== building $OLD_IMAGE from $OLD_REF =="
+# Both commits, so a log shows what was actually compared: the baseline is the
+# commit production points at, the new image is the working tree (= HEAD here).
+if ! OLD_SHA="$(git -C "$ROOT" rev-parse --verify "$OLD_REF^{commit}" 2>/dev/null)"; then
+    echo "upgrade: cannot resolve the production baseline ref '$OLD_REF' (fetch the branches first)" >&2
+    exit 1
+fi
+NEW_SHA="$(git -C "$ROOT" rev-parse HEAD)"
+echo "== baseline $OLD_REF is $OLD_SHA =="
+echo "== new image is the working tree at $NEW_SHA =="
+if [ "$OLD_SHA" = "$NEW_SHA" ]; then
+    echo "== note: the baseline is the commit under test, so this only proves the" >&2
+    echo "== data layout round-trips, not an upgrade from the live release ==" >&2
+fi
+
+echo "== building $OLD_IMAGE from $OLD_REF ($OLD_SHA) =="
 git -C "$ROOT" archive "$OLD_REF" | tar -x -C "$OLD_SRC"
 docker build -q -t "$OLD_IMAGE" "$OLD_SRC" >/dev/null
 
@@ -80,8 +98,9 @@ run_container() { # name, docker-run args... (including the image)
 startup() { # name, image, logfile, [old]
     echo "== $1 startup ($2) =="
     # New image: every optional setting from docker-compose.coolify.yml, empty.
-    # Old image: origin/main's compose only passed CLAUDE_MODEL; its code treats
-    # an empty DATA_DIR as "", so use the options that image shipped with.
+    # Old image: the release in production may predate the optional settings in
+    # this compose file, and its code treats an empty DATA_DIR as "", so pass
+    # only the option that release shipped with.
     envargs="-e CLAUDE_MODEL= -e ALLOWED_MODELS= -e ALLOWED_SLACK_USER_IDS= \
         -e ADMIN_SLACK_USER_IDS= -e ALLOWED_CREDENTIAL_TYPES= \
         -e MAX_CONCURRENT_RUNS= -e MAX_CONCURRENT_RUNS_PER_USER= \
@@ -110,21 +129,21 @@ startup() { # name, image, logfile, [old]
     echo "---- exit code: $code ----"
 }
 
-echo "== seeding with $OLD_IMAGE ($OLD_REF layout) =="
+echo "== seeding with $OLD_IMAGE ($OLD_REF at $OLD_SHA) =="
 run_container scb-upgrade-seed --entrypoint node "$OLD_IMAGE" /test/upgrade-seed.mjs
 
-echo "== new image reads the origin/main layout =="
+echo "== new image reads the production layout =="
 run_container scb-upgrade-check-new --entrypoint node "$NEW_IMAGE" /test/upgrade-check.mjs
 
 startup scb-upgrade-new "$NEW_IMAGE" "$TMP/new-startup.log"
 
-echo "== rollback: origin/main image reads the data the new image left =="
+echo "== rollback: the production image reads the data the new image left =="
 run_container scb-upgrade-check-old --entrypoint node "$OLD_IMAGE" /test/upgrade-check.mjs
 
 startup scb-upgrade-old "$OLD_IMAGE" "$TMP/old-startup.log" old
 
 # Extra observation for an image-only rollback that keeps the new compose file:
-# origin/main does not treat an empty DATA_DIR as unset.
+# the release in production does not treat an empty DATA_DIR as unset.
 startup scb-upgrade-old-newenv "$OLD_IMAGE" "$TMP/old-startup-newenv.log" new
 
 echo "== upgrade test finished =="

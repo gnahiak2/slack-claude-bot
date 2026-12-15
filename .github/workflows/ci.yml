@@ -6,7 +6,10 @@ on:
     branches: [main]
 
 # A new push to a pull request cancels the run it supersedes. A push to main is
-# a deployment: its runs are never cancelled, only queued behind each other.
+# a deployment: a run that is already going is never cancelled. GitHub keeps one
+# waiting run per group, so when several pushes to main arrive while one is
+# running, the waiting run is replaced by the newest commit, which contains the
+# older one.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -34,17 +37,19 @@ jobs:
   # The job above runs the code; this one runs the image. The suites prove the
   # privilege split, the upload race, the knowledge snapshots, the classifier
   # sandbox, the Slack MCP proxy (a fake per-user token never reaches the
-  # agent), and that the data layout of the image on origin/main still loads in
+  # agent), and that the data layout of the image in production still loads in
   # this build and can be rolled back to. Every suite uses throw-away container
   # names, volumes and fixed fake tokens; none needs a real Slack or Claude
-  # credential or any other secret.
+  # credential or any other secret. The upgrade baseline is origin/production,
+  # the release that is live before `promote`, so a push to main is compared
+  # against the previous release rather than against itself.
   container:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The upgrade suite builds the origin/main image from git.
+          # The upgrade suite builds the origin/production image from git.
           fetch-depth: 0
           persist-credentials: false
       - name: Build the image once
@@ -54,11 +59,11 @@ jobs:
           IMAGE: slack-claude-bot:ci
           SKIP_BUILD: "1"
         run: scripts/container-test/run.sh new
-      - name: Upgrade from origin/main and roll back on throw-away data
+      - name: Upgrade from the live release (origin/production) and roll back
         env:
           NEW_IMAGE: slack-claude-bot:ci
-          OLD_IMAGE: slack-claude-bot:origin-main
-          OLD_REF: origin/main
+          OLD_IMAGE: slack-claude-bot:production-baseline
+          OLD_REF: origin/production
         run: scripts/container-test/upgrade.sh
 
   # Coolify deploys the `production` branch. It only ever moves forward to a
@@ -136,7 +141,6 @@ jobs:
           problem="the health endpoint has not answered yet"
           deadline=$(( $(date +%s) + DEADLINE_SECONDS ))
           attempt=0
-          fetched=0
 
           while :; do
             attempt=$(( attempt + 1 ))
@@ -153,11 +157,11 @@ jobs:
               echo "deployed: $HEALTH_URL reports $TARGET_COMMIT (check $attempt)"
               exit 0
             else
-              # A newer deployment may be ahead of this run; fetch main so the
-              # ancestry check has the commit.
-              if [ "$fetched" = 0 ] && ! known "$live"; then
+              # A newer deployment may be ahead of this run, and one can be
+              # pushed after an earlier fetch: retry for as long as the live
+              # commit is not in this clone, so the ancestry check has it.
+              if ! known "$live"; then
                 git fetch --no-tags --quiet origin main 2>/dev/null || true
-                fetched=1
               fi
               case "$(relation "$live")" in
                 newer)

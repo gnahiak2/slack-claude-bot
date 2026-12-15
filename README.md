@@ -1931,7 +1931,7 @@ loads real b6f3a80 store files from `test/fixtures/b6f3a80/`.
 | Job | What it does |
 | --- | --- |
 | `test` | `npm ci`, the typecheck, the full test suite and the TypeScript build |
-| `container` | Builds the image once and runs the container suites against it: the upload race, the privilege layout and its migration, the channel-knowledge snapshots, the classifier sandbox and the Slack MCP token isolation. Then an upgrade and rollback: the image built from the `origin/main` tree seeds throw-away volumes, this build reads and extends that data, and the `origin/main` image reads what this build left behind |
+| `container` | Builds the image once and runs the container suites against it: the upload race, the privilege layout and its migration, the channel-knowledge snapshots, the classifier sandbox and the Slack MCP token isolation. Then an upgrade and rollback against the release that is live before this push: the image built from `origin/production` seeds throw-away volumes, this build reads and extends that data, and the `origin/production` image reads what this build left behind. Both commit SHAs are printed |
 | `promote` | Only on a push to `main`, and only after `test` and `container` pass: fast-forwards the `production` branch |
 | `verify-deploy` | Only on a push to `main`, after `promote`: waits until the deployed commit answers from the public health route |
 
@@ -1941,22 +1941,25 @@ secret: the container suites use fixed fake tokens and throw-away container
 names and volumes, and every action is pinned to a full commit SHA.
 
 A newer push to a pull request cancels the run it supersedes. A push to `main`
-never cancels an earlier run; it waits behind it, because each one is a deploy.
+never cancels a run that is already going, because each one is a deploy. GitHub
+keeps one waiting run per group, so when several pushes to `main` arrive while
+one is running, the waiting run is replaced by the newest commit, which contains
+the older one.
 
 ### How a deploy is verified
 
 A 200 from the health route proves nothing while the old container is still
 answering, so the route also says which commit it runs. Coolify puts the commit
-it deployed into its runtime `.env` file as `SOURCE_COMMIT`, and passes that
-file to the container as an env file; `docker-compose.coolify.yml` lists it as
-an env file on purpose and must not list `SOURCE_COMMIT` under `environment:`,
-because a `${SOURCE_COMMIT}` reference there would make Coolify create an
-application variable of that name and stop injecting the real commit. No build
-argument is needed: `SOURCE_COMMIT` is a
+it deployed into its runtime `.env` file as `SOURCE_COMMIT`, and it already
+passes that file to every compose service, so `docker-compose.coolify.yml` needs
+no entry for it and does not have one. It must not list `SOURCE_COMMIT` under
+`environment:` either, because a `${SOURCE_COMMIT}` reference there would make
+Coolify create an application variable of that name and stop injecting the real
+commit. No build argument is needed: `SOURCE_COMMIT` is a
 [predefined application variable](https://coolify.io/docs/applications/configuration/environment-variables)
 available in the container by default, so `Advanced → Build → Source commit
 availability` stays at "Runtime only" and the Docker build cache keeps working
-(see also "Application build arguments" in the
+(see "Application build arguments" and the env-file behaviour in the
 [Docker Compose build docs](https://coolify.io/docs/applications/builds/docker-compose)).
 
 `/claude/healthz` reports `{"ok":true,"commit":"<40-hex sha>"}` when that
@@ -1975,11 +1978,13 @@ Two more workflows run without any secret:
 
 - `.github/workflows/codeql.yml` analyses `javascript-typescript` and `actions`
   on pull requests, on pushes to `main` and once a week.
-- `.github/workflows/security.yml` reviews dependency changes on pull requests,
-  scans the built image with Trivy (fails only on fixable CRITICAL findings, and
-  reports unfixed ones without failing), and scans the repository and its
-  history with gitleaks. The only allowlisted values are the fake tokens the
-  tests use, each limited to one file and one literal in `.gitleaks.toml`.
+- `.github/workflows/security.yml` reviews dependency changes on pull requests
+  and scans the repository and its history with gitleaks (the only allowlisted
+  values are the fake tokens the tests use, each limited to one file and one
+  literal in `.gitleaks.toml`). It also scans the built image with Trivy twice:
+  one pass fails the run on a fixable CRITICAL finding, and a second, never
+  failing pass lists HIGH and CRITICAL findings whether or not a fix exists, so
+  the unfixed ones stay visible.
 
 Nothing scheduled promotes, deploys or changes `production`.
 

@@ -15,6 +15,9 @@ on:
 permissions:
   contents: read
 
+# Superseded pull-request scans are cancelled. On main, a scan that is already
+# going is never cancelled; GitHub keeps one waiting run per group, so a waiting
+# one is replaced by the newest commit, which contains the older one.
 concurrency:
   group: codeql-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
