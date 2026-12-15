@@ -1066,6 +1066,26 @@ fails fast, naming the variable and path but never the value, when a file is
 missing, is a symlink or not a regular file, is group- or world-readable, is
 empty, does not look like a Slack token, or is a malformed keys file.
 
+#### Optional: encrypt `./secrets` for git with sops + age
+
+If you want a backup of the secret files in a git repository, encrypt them with
+[sops](https://getsops.io/) and [age](https://github.com/FiloSottile/age)
+instead of committing plaintext. Example commands only; the bot itself has no
+dependency on either tool:
+
+```sh
+age-keygen -o ~/.config/sops/age/keys.txt
+export SOPS_AGE_KEY_FILE=~/.config/sops/age/keys.txt
+sops --encrypt --age "$(age-keygen -y ~/.config/sops/age/keys.txt)" \
+  secrets/encryption_keys > secrets/encryption_keys.enc
+sops --decrypt secrets/encryption_keys.enc > secrets/encryption_keys
+chmod 600 secrets/encryption_keys
+```
+
+Keep the decrypted files out of git (`secrets/` is already ignored) and only
+commit the `*.enc` files. Decrypt after checkout, before
+`docker compose up`.
+
 ### Master keys and rotation
 
 `secrets/encryption_keys` has one entry per line:
@@ -1487,6 +1507,19 @@ loads real b6f3a80 store files from `test/fixtures/b6f3a80/`.
 | `slack-manifest.yaml` | Slack app manifest used in step 2 |
 | `Dockerfile` | Node 22 image with pinned Python document libraries and bundled skills |
 | `test/` | Unit/integration tests (`node:test`, run with `tsx`) |
+
+## Automatic deployment
+
+`.github/workflows/ci.yml` runs the typecheck, tests, build and Docker build on
+every pull request and every push to `main`. When a push to `main` passes, the
+workflow fast-forwards the `production` branch, and Coolify deploys that branch
+from `docker-compose.coolify.yml`. A failing commit is never deployed.
+
+To set it up on another server, create a Coolify application from your fork
+(branch `production`, build pack Docker Compose, file
+`/docker-compose.coolify.yml`), turn pull request previews off, and create the
+host directories listed at the top of that file. Each deploy restarts the bot
+and interrupts requests in progress.
 
 ## License
 
