@@ -2,6 +2,7 @@
 # Real-container tests for the upload race and the privilege layout.
 #
 #   scripts/container-test/run.sh new          build slack-claude-bot:hotfix-test from the working tree, run race + functional + knowledge + classifier + Slack MCP token isolation
+#                                              (with SKIP_BUILD=1 it uses $IMAGE as it is; CI builds once)
 #   scripts/container-test/run.sh old <ref>    build the same tag from git ref <ref> and run only the race (expected to FAIL)
 #
 # Uses only the tag slack-claude-bot:hotfix-test and throw-away volumes
@@ -31,7 +32,11 @@ run() { # name, extra-env..., -- args
 
 case "${1:-new}" in
 new)
-    docker build -q -t "$IMAGE" "$ROOT" >/dev/null
+    if [ "${SKIP_BUILD:-0}" = "1" ]; then
+        echo "== using the existing $IMAGE (SKIP_BUILD=1) =="
+    else
+        docker build -q -t "$IMAGE" "$ROOT" >/dev/null
+    fi
     echo "== race (new code, ${SECONDS_RACE}s) =="
     run scb-hotfix-race -e EXPECT_READONLY=1 --entrypoint node "$IMAGE" /test/test.mjs race "$SECONDS_RACE"
     cleanup
