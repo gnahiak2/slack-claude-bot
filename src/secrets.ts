@@ -356,3 +356,48 @@ export async function loadRuntimeSecrets(
     insecureEnvSecrets: bot.insecure || app.insecure,
   };
 }
+
+/**
+ * Load a secret the bot can run without.
+ *
+ * Returns null when the file is missing and (in insecure dev mode) the variable
+ * is unset, so an optional feature can turn itself off instead of failing
+ * startup. The same file rules apply when it *is* present: regular file, no
+ * symlink, owner-only mode.
+ */
+export async function loadOptionalSecret(
+  envKey: string,
+  opts: SecretOptions = {},
+): Promise<string | null> {
+  const env = opts.env ?? process.env;
+  const insecure = parseInsecureEnvSecrets(env);
+  const log = opts.log ?? (() => undefined);
+  const path = resolveSecretPath(envKey, env);
+
+  if (await fileExists(path)) {
+    const buffer = await readSecretFile({ path, envKey });
+    try {
+      const value = buffer.toString("utf8").trim();
+      return value.length > 0 ? value : null;
+    } finally {
+      buffer.fill(0);
+    }
+  }
+
+  const fromEnv = (env[envKey] ?? "").trim();
+  if (fromEnv.length === 0) return null;
+  if (!insecure) {
+    // This feature is optional, so a misplaced secret must not stop the bot:
+    // the caller logs this and leaves the feature off. Secrets go in files
+    // (an env var is visible in `docker inspect` and /proc/<pid>/environ).
+    throw new Error(
+      `${envKey}: secret file ${path} not found; put the secret in that file ` +
+        "(mode 600) instead of the environment",
+    );
+  }
+  log(
+    `WARNING: ALLOW_INSECURE_ENV_SECRETS is set, so ${envKey} is read from the plain ` +
+      "environment. This is for local development only; deployments must use secret files.",
+  );
+  return fromEnv;
+}

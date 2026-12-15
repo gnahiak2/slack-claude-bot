@@ -8,6 +8,7 @@ import { log, logError } from "./logging.js";
 import { MemoryStore } from "./memory.js";
 import { ScheduleStore } from "./schedules.js";
 import { loadKeyRing } from "./secrets.js";
+import { SlackUserTokenStore } from "./slackUserTokens.js";
 import { UserStore } from "./store.js";
 import type { RotationReport } from "./store.js";
 
@@ -16,8 +17,9 @@ import type { RotationReport } from "./store.js";
  *
  * Re-encrypts every sealed store with the active key (the last key line in the
  * keys file): credentials (`users.json`), memory notes (`memory.json`),
- * schedule prompts (`schedules.json`), channel instructions (`channels.json`)
- * and connector URLs/auth headers (`connectors.json`). It prints counts per
+ * schedule prompts (`schedules.json`), channel instructions (`channels.json`),
+ * connector URLs/auth headers (`connectors.json`) and Slack account tokens
+ * (`slack-tokens.json`). It prints counts per
  * store only — never a token, note, prompt, instruction, URL or header value,
  * never key material — and exits non-zero if any record still uses an old key
  * or cannot be decrypted.
@@ -90,12 +92,16 @@ export async function rotateKeys(options: RotateKeysOptions = {}): Promise<numbe
   const connectors = new ConnectorStore(path.join(dataDir, "connectors.json"), keys, {
     log: write,
   });
+  const slackTokens = new SlackUserTokenStore(path.join(dataDir, "slack-tokens.json"), keys, {
+    log: write,
+  });
   await Promise.all([
     users.init(),
     memory.init(),
     schedules.init(),
     channels.init(),
     connectors.init(),
+    slackTokens.init(),
   ]);
 
   const reports: Array<{ label: string; report: RotationReport }> = [
@@ -104,6 +110,7 @@ export async function rotateKeys(options: RotateKeysOptions = {}): Promise<numbe
     { label: "schedules:", report: await schedules.rotateAll() },
     { label: "channels:", report: await channels.rotateAll() },
     { label: "connectors:", report: await connectors.rotateAll() },
+    { label: "slack-tokens:", report: await slackTokens.rotateAll() },
   ];
 
   for (const entry of reports) {
