@@ -39,6 +39,19 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 
 import type { SlackOAuthPaths } from "./slackPaths.js";
 import { resolveOAuthPaths } from "./slackPaths.js";
+import {
+  CONTENT_SECURITY_POLICY,
+  PAGE_BUSY,
+  PAGE_DENIED,
+  PAGE_FAILED,
+  PAGE_LANDING,
+  PAGE_METHOD,
+  PAGE_MISMATCH,
+  PAGE_NOT_FOUND,
+  PAGE_OK,
+  landingPaths,
+  resultPage,
+} from "./webPages.js";
 
 export const SLACK_AUTHORIZE_URL = "https://slack.com/oauth/v2_user/authorize";
 export const SLACK_ACCESS_URL = "https://slack.com/api/oauth.v2.user.access";
@@ -680,71 +693,8 @@ export class RateLimiter {
 // Static pages
 // ---------------------------------------------------------------------------
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-/**
- * One small page. Nothing from the request is reflected: every page is a fixed
- * string, so this parameter is only ever one of the callers' literals.
- */
-export function resultPage(args: { title: string; heading: string; body: string }): string {
-  return [
-    "<!doctype html>",
-    '<html lang="en">',
-    "<head>",
-    '<meta charset="utf-8">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    '<meta name="robots" content="noindex">',
-    `<title>${escapeHtml(args.title)}</title>`,
-    "</head>",
-    "<body>",
-    `<h1>${escapeHtml(args.heading)}</h1>`,
-    `<p>${escapeHtml(args.body)}</p>`,
-    "</body>",
-    "</html>",
-  ].join("\n");
-}
-
-const PAGE_OK = resultPage({
-  title: "Slack connected",
-  heading: "Slack connected",
-  body: "You can close this tab and go back to Slack. Only you can see or use this connection.",
-});
-const PAGE_DENIED = resultPage({
-  title: "Connection cancelled",
-  heading: "Connection cancelled",
-  body: "Slack access was not granted, so nothing was connected. You can start again from Slack.",
-});
-const PAGE_FAILED = resultPage({
-  title: "Connection failed",
-  heading: "Connection failed",
-  body: "This connection link did not work. Start again from Slack: the link is single use and expires after ten minutes.",
-});
-const PAGE_MISMATCH = resultPage({
-  title: "Connection rejected",
-  heading: "Connection rejected",
-  body: "That Slack account does not match the person who started this connection, so nothing was connected.",
-});
-const PAGE_NOT_FOUND = resultPage({
-  title: "Not found",
-  heading: "Not found",
-  body: "This page does not exist.",
-});
-const PAGE_BUSY = resultPage({
-  title: "Too many requests",
-  heading: "Too many requests",
-  body: "Please wait a moment and start again from Slack.",
-});
-const PAGE_METHOD = resultPage({
-  title: "Method not allowed",
-  heading: "Method not allowed",
-  body: "This page only answers GET requests.",
-});
+// The page markup lives in ./webPages.ts.
+export { resultPage };
 
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "content-type": "text/html; charset=utf-8",
@@ -758,8 +708,8 @@ const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   // No cookies are ever set and no scripts are allowed to run. Deliberately no
   // Strict-Transport-Security: this host is shared with other services and an
   // includeSubDomains policy here would affect them.
-  "content-security-policy":
-    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  // The only allowance is the hash of the one inline stylesheet.
+  "content-security-policy": CONTENT_SECURITY_POLICY,
 };
 
 // ---------------------------------------------------------------------------
@@ -842,6 +792,7 @@ export function createOAuthCallbackServer(deps: OAuthCallbackDeps): OAuthCallbac
   const exchange = deps.exchange ?? exchangeCode;
   const revoke = deps.revoke ?? revokeUserToken;
   const paths = deps.config.paths;
+  const landing = landingPaths(paths);
   const maxConcurrent = Math.max(1, deps.maxConcurrent ?? MAX_CONCURRENT_EXCHANGES);
   let active = 0;
 
@@ -868,6 +819,12 @@ export function createOAuthCallbackServer(deps: OAuthCallbackDeps): OAuthCallbac
     // Everything that is not the callback path is answered and dropped here,
     // before any state lookup or budget charge.
     if (!paths.acceptedCallbackPaths.includes(path)) {
+      // The public prefix root: a fixed page, no state, no budget.
+      if (landing.includes(path)) {
+        if (request.method !== "GET") respond(response, 405, PAGE_METHOD, { allow: "GET" });
+        else respond(response, 200, PAGE_LANDING);
+        return;
+      }
       respond(response, 404, PAGE_NOT_FOUND);
       return;
     }

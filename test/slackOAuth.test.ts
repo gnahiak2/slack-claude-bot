@@ -919,3 +919,133 @@ test("pages: every page is static and escaped", () => {
   assert.equal(page.includes("&lt;t&gt;"), true);
   assert.match(page, /<meta charset="utf-8">/);
 });
+
+// ---------------------------------------------------------------------------
+// Web pages: CSP hash, no inline style/script, landing page routes
+// ---------------------------------------------------------------------------
+
+import { createHash } from "node:crypto";
+import {
+  CONTENT_SECURITY_POLICY,
+  PAGE_BUSY,
+  PAGE_DENIED,
+  PAGE_FAILED,
+  PAGE_LANDING,
+  PAGE_METHOD,
+  PAGE_MISMATCH,
+  PAGE_NOT_FOUND,
+  PAGE_OK,
+  PAGE_STYLE,
+  landingPaths,
+} from "../src/webPages.ts";
+
+const ALL_PAGES = [
+  PAGE_OK,
+  PAGE_DENIED,
+  PAGE_FAILED,
+  PAGE_MISMATCH,
+  PAGE_NOT_FOUND,
+  PAGE_BUSY,
+  PAGE_METHOD,
+  PAGE_LANDING,
+];
+
+test("pages: the CSP style hash is the hash of the served stylesheet", async () => {
+  const hash = createHash("sha256").update(PAGE_STYLE, "utf8").digest("base64");
+  assert.equal(
+    CONTENT_SECURITY_POLICY,
+    `default-src 'none'; style-src 'sha256-${hash}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+  );
+  assert.equal(CONTENT_SECURITY_POLICY.includes("unsafe"), false);
+  const harness = await startCallback();
+  try {
+    const response = await fetch(`${harness.baseUrl}/claude`);
+    assert.equal(response.headers.get("content-security-policy"), CONTENT_SECURITY_POLICY);
+    const html = await response.text();
+    const styles = [...html.matchAll(/<style>([\s\S]*?)<\/style>/g)];
+    assert.equal(styles.length, 1);
+    assert.equal(createHash("sha256").update(styles[0]![1]!, "utf8").digest("base64"), hash);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("pages: no inline style attributes, scripts, handlers or external requests", () => {
+  for (const page of ALL_PAGES) {
+    assert.equal(/\sstyle\s*=/i.test(page), false);
+    assert.equal(/<script/i.test(page), false);
+    assert.equal(/\son[a-z]+\s*=/i.test(page), false);
+    assert.equal(/<(img|link|iframe|object|embed|form)\b/i.test(page), false);
+    assert.equal(/@import|url\(/i.test(PAGE_STYLE), false);
+    assert.equal((page.match(/<style>/g) ?? []).length, 1);
+    // The only external reference is the project link, which is a navigation.
+    const hrefs = [...page.matchAll(/(?:href|src)="([^"]+)"/g)].map((m) => m[1]);
+    for (const href of hrefs) assert.equal(href, "https://github.com/gnahiak2/slack-claude-bot");
+  }
+  assert.match(PAGE_LANDING, /!slack connect/);
+  assert.match(PAGE_LANDING, /\/claude-login/);
+  assert.match(PAGE_LANDING, /unofficial/i);
+});
+
+test("landing: paths for prefixed, stripped and no-prefix configs", () => {
+  const prefixed = resolveOAuthPaths("https://api.example.com/claude/slack/oauth/callback")!;
+  assert.deepEqual([...landingPaths(prefixed)], ["/claude", "/claude/", "/"]);
+  const bare = resolveOAuthPaths("https://api.example.com/oauth-callback")!;
+  assert.equal(bare.prefix, null);
+  assert.deepEqual([...landingPaths(bare)], ["/"]);
+  // A callback alias equal to a landing path wins: the landing never shadows it.
+  const odd = resolveOAuthPaths("https://api.example.com/claude/claude")!;
+  assert.equal(landingPaths(odd).includes("/claude"), false);
+  assert.equal(landingPaths(odd).includes("/claude/"), true);
+});
+
+test("landing: GET serves the page, everything else is unchanged", async () => {
+  const harness = await startCallback();
+  try {
+    for (const path of ["/claude", "/claude/", "/", "/claude?code=x&state=y"]) {
+      const response = await fetch(`${harness.baseUrl}${path}`);
+      assert.equal(response.status, 200, path);
+      assert.equal(await response.text(), PAGE_LANDING);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("x-frame-options"), "DENY");
+    }
+    for (const method of ["POST", "PUT", "DELETE"]) {
+      const response = await fetch(`${harness.baseUrl}/claude`, { method });
+      assert.equal(response.status, 405);
+      assert.equal(response.headers.get("allow"), "GET");
+    }
+    for (const path of ["/claude/nope", "/claude//", "/nope", "/claude/slack", "/CLAUDE"]) {
+      const response = await fetch(`${harness.baseUrl}${path}`);
+      assert.equal(response.status, 404, path);
+      assert.equal(await response.text(), PAGE_NOT_FOUND);
+    }
+    // Health and callback still win, and the landing page spent no state.
+    assert.equal((await fetch(`${harness.baseUrl}/claude/healthz`)).status, 200);
+    assert.equal((await fetch(`${harness.baseUrl}/claude/slack/oauth/callback`)).status, 400);
+    assert.equal(harness.connected.length, 0);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("landing: a config without a prefix serves only the root", async () => {
+  const paths = resolveOAuthPaths("https://api.example.com/oauth-callback")!;
+  const server = createOAuthCallbackServer({
+    config: config({ port: 0, paths, redirectUrl: "https://api.example.com/oauth-callback" }),
+    states: new OAuthStateStore(),
+    onConnected: async () => {},
+    log: () => {},
+  });
+  await server.listen();
+  const address = server.server.address();
+  if (address === null || typeof address === "string") throw new Error("no port");
+  const base = `http://127.0.0.1:${address.port}`;
+  try {
+    assert.equal((await fetch(`${base}/`)).status, 200);
+    assert.equal((await fetch(`${base}/claude`)).status, 404);
+    assert.equal((await fetch(`${base}/`, { method: "POST" })).status, 405);
+    assert.equal((await fetch(`${base}/healthz`)).status, 200);
+  } finally {
+    await server.close();
+  }
+});
