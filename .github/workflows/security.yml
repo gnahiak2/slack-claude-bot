@@ -38,9 +38,11 @@ jobs:
         with:
           fail-on-severity: high
 
-  # Blocks only on a fixable CRITICAL vulnerability in the image that is
-  # actually deployed. Unfixed findings are reported by Trivy but do not fail
-  # the run: there is no version to move to yet.
+  # Two passes over the same built image. The first blocks on a fixable CRITICAL
+  # vulnerability: there is a version to move to, so nothing excuses it. The
+  # second lists HIGH and CRITICAL findings whether or not a fix exists, and
+  # never fails the run, so the unfixed ones (and everything the blocking pass
+  # hides by design) are still visible in the log.
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -50,7 +52,7 @@ jobs:
           persist-credentials: false
       - name: Build the image
         run: docker build -t slack-claude-bot:scan .
-      - name: Scan for fixable CRITICAL vulnerabilities
+      - name: Block on fixable CRITICAL vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: slack-claude-bot:scan
@@ -59,6 +61,15 @@ jobs:
           ignore-unfixed: true
           format: table
           exit-code: "1"
+      - name: Report HIGH and CRITICAL findings, fixed or not (never blocks)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: slack-claude-bot:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
+          format: table
+          exit-code: "0"
 
   # Fails on a secret in the repository or its history. The only allowlisted
   # values are the fake tokens the tests use (.gitleaks.toml).
