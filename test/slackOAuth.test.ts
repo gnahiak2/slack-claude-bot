@@ -13,6 +13,7 @@ import {
   MAX_CALLBACK_URL_CHARS,
   OAUTH_STATE_TTL_MS,
   OAuthStateStore,
+  SLACK_USER_SCOPES,
   RateLimiter,
   authorizeUrl,
   createOAuthCallbackServer,
@@ -220,7 +221,10 @@ test("authorize: user scopes, exact redirect URI, state, no PKCE", () => {
   assert.equal(url.searchParams.get("client_id"), "1234.5678");
   assert.equal(url.searchParams.get("redirect_uri"), REDIRECT);
   assert.equal(url.searchParams.get("state"), "state-value");
-  const scopes = (url.searchParams.get("user_scope") ?? "").split(",");
+  // /oauth/v2_user/authorize wants `scope`, not `user_scope`.
+  assert.equal(url.searchParams.get("user_scope"), null);
+  const scopes = (url.searchParams.get("scope") ?? "").split(",");
+  assert.deepEqual(scopes, [...SLACK_USER_SCOPES]);
   assert.ok(scopes.includes("search:read.public"));
   assert.ok(scopes.includes("search:read.im"));
   assert.ok(!scopes.includes("users:read.email"));

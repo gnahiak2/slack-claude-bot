@@ -317,7 +317,10 @@ export function authorizeUrl(
 ): string {
   const url = new URL(SLACK_AUTHORIZE_URL);
   url.searchParams.set("client_id", config.clientId);
-  url.searchParams.set("user_scope", SLACK_USER_SCOPES.join(","));
+  // The dedicated /oauth/v2_user/authorize endpoint takes `scope` (it only
+  // issues user tokens). `user_scope` is the name used by /oauth/v2/authorize;
+  // sent here, Slack reports "No scopes requested".
+  url.searchParams.set("scope", SLACK_USER_SCOPES.join(","));
   url.searchParams.set("redirect_uri", config.redirectUrl);
   url.searchParams.set("state", state);
   const team = (options.team ?? "").trim();
