@@ -130,6 +130,7 @@ async function main(): Promise<void> {
     maxConcurrentRuns,
     maxConcurrentRunsPerUser,
     autoClassifierModel,
+    slackApiUrl,
     shutdownWaitMs,
   } = parseRuntimeConfig(process.env);
 
@@ -223,6 +224,10 @@ async function main(): Promise<void> {
     socketMode: true,
     logLevel,
     logger: makeBoltLogger(logLevel),
+    // Only set by tests or an operator's API proxy; empty means Slack itself.
+    ...(slackApiUrl
+      ? { clientOptions: { slackApiUrl } }
+      : {}),
   });
   const client = app.client;
 

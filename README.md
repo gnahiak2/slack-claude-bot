@@ -766,6 +766,7 @@ them. `.env` is loaded by Compose and holds non-secret values only.
 | `SHUTDOWN_WAIT_MS` | `10000` | How long shutdown waits for stopped runs to settle, capped at 20s. `docker-compose.yml` sets `stop_grace_period: 30s` to match. |
 | `BUNDLED_SKILLS_DIR` | `/app/plugins/slack-skills` | Override the bundled skills plugin directory (defaults to `./plugins/slack-skills` outside the image when `/app` is absent). |
 | `LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug`. |
+| `SLACK_API_URL` | unset (Slack) | Override the Slack Web API base URL, for tests or an egress proxy. Leave unset in normal deployments. |
 | `SLACK_BOT_TOKEN_FILE` | `/run/secrets/slack_bot_token` | Path to the bot token file. |
 | `SLACK_APP_TOKEN_FILE` | `/run/secrets/slack_app_token` | Path to the app-level token file. |
 | `ENCRYPTION_KEYS_FILE` | `/run/secrets/encryption_keys` | Path to the master-keys file. `ENCRYPTION_KEY_FILE` is accepted as an older spelling. |

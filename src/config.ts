@@ -66,6 +66,8 @@ export interface RuntimeConfig {
   maxConcurrentRunsPerUser: number;
   /** Trimmed override, or undefined when unset/empty (the classifier default). */
   autoClassifierModel: string | undefined;
+  /** Optional Slack Web API base URL (tests/proxies); undefined means Slack. */
+  slackApiUrl: string | undefined;
   shutdownWaitMs: number;
 }
 
@@ -94,6 +96,7 @@ export function parseRuntimeConfig(
   env: Record<string, string | undefined> = process.env,
 ): RuntimeConfig {
   const autoClassifierModel = (env.AUTO_CLASSIFIER_MODEL ?? "").trim();
+  const slackApiUrl = (env.SLACK_API_URL ?? "").trim();
 
   return {
     dataDir: parseDirectory(env.DATA_DIR, "data"),
@@ -133,6 +136,7 @@ export function parseRuntimeConfig(
     ),
     autoClassifierModel:
       autoClassifierModel.length > 0 ? autoClassifierModel : undefined,
+    slackApiUrl: slackApiUrl.length > 0 ? slackApiUrl : undefined,
     shutdownWaitMs: parseShutdownWaitMs(env.SHUTDOWN_WAIT_MS),
   };
 }
