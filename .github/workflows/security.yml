@@ -51,6 +51,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build the image
+        id: build
         run: docker build -t slack-claude-bot:scan .
       - name: Block on fixable CRITICAL vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -61,7 +62,11 @@ jobs:
           ignore-unfixed: true
           format: table
           exit-code: "1"
+      # Runs even when the blocking scan above failed, so the unfixed findings
+      # it hides are still listed. It is skipped when the image itself could not
+      # be built, rather than adding a second error about a missing image.
       - name: Report HIGH and CRITICAL findings, fixed or not (never blocks)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: slack-claude-bot:scan
