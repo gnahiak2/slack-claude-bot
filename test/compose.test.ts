@@ -168,12 +168,10 @@ test("compose: SOURCE_COMMIT arrives through Coolify's .env, never as an environ
     [],
     "SOURCE_COMMIT must not be listed under environment:",
   );
-  const raw = readFileSync(path.join(ROOT, "docker-compose.coolify.yml"), "utf8");
-  assert.match(
-    raw,
-    /^\s+env_file:\n\s+- path: \.env\n\s+required: false$/m,
-    "Coolify's .env is passed as an optional env file, which is how SOURCE_COMMIT reaches the container",
-  );
+  // Coolify already passes its own .env to every compose service, so the file
+  // must not declare an env_file of its own: that would only add a second
+  // place to keep in step.
+  assert.equal(coolify.get("env_file"), undefined);
 });
 
 test("compose: the local file publishes the OAuth callback on loopback only", () => {
