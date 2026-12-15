@@ -1,6 +1,7 @@
 import type { types } from "@slack/bolt";
 
 import {
+  SUBSCRIPTION_TERMS_WARNING,
   classifyToken,
   describeAllowedCredentialTypes,
   describeCredentialKind,
@@ -43,8 +44,17 @@ export function loginView(
   if (acceptsApi) {
     lines.push(`${step}. Or paste a Claude Console API key (\`sk-ant-api…\`).`);
   }
+  lines.push("");
+  if (acceptsOauth) {
+    lines.push(SUBSCRIPTION_TERMS_WARNING);
+    if (!acceptsApi) {
+      lines.push(
+        "This bot is configured to accept OAuth tokens only, so ask the operator before using a subscription token.",
+      );
+    }
+    lines.push("");
+  }
   lines.push(
-    "",
     acceptsOauth && acceptsApi
       ? "The token is encrypted with AES-256-GCM before it is stored, is only used for your own requests, and is never shown again."
       : `This bot only accepts ${describeAllowedCredentialTypes(allowed)}. The token is encrypted with AES-256-GCM before it is stored and is never shown again.`,

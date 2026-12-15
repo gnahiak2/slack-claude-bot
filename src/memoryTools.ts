@@ -30,6 +30,7 @@ import {
 } from "./memory.js";
 import type { AccessLookup } from "./slackAccess.js";
 import { isConversationId, isUserId } from "./slackAccess.js";
+import { missingScopeMessage } from "./slackErrors.js";
 import { errorResult, jsonResult, toolErrorText } from "./toolSupport.js";
 
 /** The trusted, run-bound identity needed by the memory tools. */
@@ -85,31 +86,37 @@ export async function checkChannelMemoryAccess(
   }
 
   let guest: boolean | null;
+  let scopeProblem: string | null = null;
   try {
     guest = await access.isGuest(context.userId);
-  } catch {
+  } catch (error) {
+    scopeProblem = missingScopeMessage(error);
     guest = null;
   }
   if (guest !== false) {
     return {
       allowed: false,
       reason:
-        guest === true
+        scopeProblem ??
+        (guest === true
           ? "Guests cannot use channel notes."
-          : "I couldn't verify your account, so I won't use channel notes.",
+          : "I couldn't verify your account, so I won't use channel notes."),
     };
   }
 
   let member: boolean | null;
   try {
     member = await access.isMember(context.channel, context.userId);
-  } catch {
+  } catch (error) {
+    scopeProblem = missingScopeMessage(error);
     member = null;
   }
   if (member !== true) {
     return {
       allowed: false,
-      reason: "You're not a verified member of this channel, so I won't use its notes.",
+      reason:
+        scopeProblem ??
+        "You're not a verified member of this channel, so I won't use its notes.",
     };
   }
 

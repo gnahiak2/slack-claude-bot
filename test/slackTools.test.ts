@@ -1266,3 +1266,80 @@ test("memory tools: deleting another member's channel note requires a workspace 
     await fs.rm(path.dirname(file), { recursive: true, force: true });
   }
 });
+
+test("slackTools: missing scopes say the Slack app needs updating, not a raw API error", async () => {
+  const scopeError = (scope: string): Error =>
+    Object.assign(new Error("An API error occurred: missing_scope"), {
+      code: "slack_webapi_platform_error",
+      data: { ok: false, error: "missing_scope", needed: scope },
+    });
+
+  const client = {
+    users: {
+      info: async () => {
+        throw scopeError("users:read");
+      },
+    },
+    reactions: {
+      add: async () => {
+        throw scopeError("reactions:write");
+      },
+    },
+    files: {
+      uploadV2: async () => {
+        throw scopeError("files:write");
+      },
+    },
+    conversations: {
+      info: async () => {
+        throw scopeError("channels:read");
+      },
+      history: async () => {
+        throw scopeError("channels:read");
+      },
+      replies: async () => {
+        throw scopeError("channels:read");
+      },
+    },
+  } as unknown as WebClient;
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "scb-scope-"));
+  const tools = buildTools(
+    {
+      client,
+      context: dmContext({ workspaceDir: dir }),
+      conversations: async () => {
+        throw scopeError("channels:read");
+      },
+    },
+    async () => {
+      throw scopeError("channels:read");
+    },
+  );
+
+  const assertScope = (result: { content: Array<{ text: string }>; isError?: boolean }, scope: string): void => {
+    const text = textOf(result);
+    assert.equal(result.isError, true);
+    assert.match(text, /Slack app needs updating/);
+    assert.ok(text.includes(scope), `expected ${scope} in: ${text}`);
+    assert.ok(!text.includes("An API error occurred"), text);
+  };
+
+  assertScope(await tools.call("get_user", { user: "U2" }), "users:read");
+  assertScope(
+    await tools.call("add_reaction", { emoji: "eyes", message_ts: "1.0" }),
+    "reactions:write",
+  );
+
+  try {
+    await fs.writeFile(path.join(dir, "note.txt"), "hello");
+    assertScope(await tools.call("send_file", { path: "note.txt" }), "files:write");
+    assertScope(await tools.call("list_channels", {}), "channels:read");
+
+    // A different conversation needs conversations.info first; the scope error
+    // becomes a clear denial rather than "you're not a member".
+    assertScope(await tools.call("read_channel", { channel: "C9" }), "channels:read");
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

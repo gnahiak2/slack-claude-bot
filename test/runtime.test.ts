@@ -20,12 +20,18 @@ import { ConnectorStore } from "../src/connectors.ts";
 import { parseKeysFile } from "../src/keys.ts";
 import { KnowledgeStore, MAX_KNOWLEDGE_FILE_BYTES } from "../src/knowledge.ts";
 import { RunRegistry, StatusSetter } from "../src/live.ts";
+import {
+  LOGIN_SUBMIT_CALLBACK,
+  TOKEN_ACTION_ID,
+  TOKEN_BLOCK_ID,
+} from "../src/login.ts";
 import { MemoryStore } from "../src/memory.ts";
 import { buildModelPolicy } from "../src/models.ts";
 import { PrefsStore } from "../src/prefs.ts";
 import { ReplyRegistry } from "../src/replyRegistry.ts";
 import type { RunPromptArgs } from "../src/runService.ts";
 import { ScheduleStore } from "../src/schedules.ts";
+import { registerSlashCommands } from "../src/slashCommands.ts";
 import { SessionStore, UserStore, sessionKey } from "../src/store.ts";
 import { UsageStore } from "../src/usage.ts";
 import { UidStore } from "../src/uids.ts";
@@ -45,9 +51,16 @@ function fakeSlack(options: {
   guests?: Set<string>;
   /** Slack user id that started the thread (`conversations.replies`). */
   threadStarter?: string;
+  /** Simulate a Slack app that was installed before the new scopes existed. */
+  missingScopes?: boolean;
 } = {}) {
   const calls: Call[] = [];
   let ts = 1700000000;
+  const scopeError = (scope: string): Error =>
+    Object.assign(new Error("An API error occurred: missing_scope"), {
+      code: "slack_webapi_platform_error",
+      data: { ok: false, error: "missing_scope", needed: scope },
+    });
   const record = (method: string, args: Record<string, any>) => {
     calls.push({ method, args });
   };
@@ -70,6 +83,7 @@ function fakeSlack(options: {
     conversations: {
       info: async (args: Record<string, any>) => {
         record("conversations.info", args);
+        if (options.missingScopes) throw scopeError("channels:read");
         return {
           ok: true,
           channel: {
@@ -107,6 +121,7 @@ function fakeSlack(options: {
     users: {
       conversations: async (args: Record<string, any>) => {
         record("users.conversations", args);
+        if (options.missingScopes) throw scopeError("channels:read");
         const members = options.members ?? { C1: ["U1", "U2", "UBOT"] };
         return {
           ok: true,
@@ -124,6 +139,7 @@ function fakeSlack(options: {
       },
       info: async (args: Record<string, any>) => {
         record("users.info", args);
+        if (options.missingScopes) throw scopeError("users:read");
         return {
           ok: true,
           user: {
@@ -891,6 +907,92 @@ test("runtime: channel instruction changes need an admin by default and announce
     } finally {
       await admin.cleanup();
     }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+
+test("runtime: !model, !stats, App Home and login still work with the new scopes missing", async () => {
+  const h = await setup({ missingScopes: true });
+  try {
+    await run(h, "!model");
+    const modelReply = lastEphemeral(h);
+    assert.ok(modelReply.length > 0);
+    assert.doesNotMatch(modelReply, /An API error occurred|missing_scope/);
+
+    await run(h, "!stats");
+    assert.match(lastEphemeral(h), /Your Claude usage/);
+    assert.doesNotMatch(lastEphemeral(h), /An API error occurred|missing_scope/);
+
+    await h.runtime.publishHome("U1");
+    const home = h.calls.filter((call) => call.method === "views.publish").at(-1);
+    assert.ok(home, "App Home is published");
+    const blocks = home!.args.view.blocks as Array<Record<string, unknown>>;
+    assert.ok(Array.isArray(blocks) && blocks.length > 0);
+
+    // The existing slash command and modal flow: open the login modal, submit
+    // a token, store it and republish Home.
+    const handlers = new Map<string, (args: any) => Promise<void>>();
+    const app = {
+      command(id: string, handler: (args: any) => Promise<void>) {
+        handlers.set(id, handler);
+      },
+      view(id: string, handler: (args: any) => Promise<void>) {
+        handlers.set(id, handler);
+      },
+      action() {},
+      event() {},
+      use() {},
+    };
+    registerSlashCommands({
+      app: app as never,
+      client: h.client,
+      users: h.users,
+      sessions: h.sessions,
+      prefs: h.prefs,
+      schedules: h.schedules,
+      approvals: new ApprovalRegistry(),
+      runs: new RunRegistry(),
+      runtime: h.runtime,
+      allowedCredentialTypes: new Set(["oauth", "api"]),
+      modelPolicy: buildModelPolicy({}),
+      schedulerRefresh: () => undefined,
+      log: () => undefined,
+    });
+
+    let acked = false;
+    await handlers.get("/claude-login")!({
+      ack: async () => {
+        acked = true;
+      },
+      body: { user_id: "U1", trigger_id: "trigger-1" },
+      client: h.client,
+    });
+    assert.equal(acked, true);
+    const opened = h.calls.filter((call) => call.method === "views.open").at(-1);
+    assert.ok(opened, "login modal opened");
+
+    const replacement = "sk-ant-api03-replacement-token-0123456789";
+    await handlers.get(LOGIN_SUBMIT_CALLBACK)!({
+      ack: async () => undefined,
+      body: { user: { id: "U1" } },
+      view: {
+        state: {
+          values: {
+            [TOKEN_BLOCK_ID]: { [TOKEN_ACTION_ID]: { value: replacement } },
+          },
+        },
+      },
+      client: h.client,
+    });
+    assert.equal(await h.users.getToken("U1"), replacement);
+
+    const publicText = h.calls
+      .filter((call) => call.method === "chat.postMessage" || call.method === "chat.postEphemeral")
+      .map((call) => String(call.args.text ?? ""))
+      .join("\n");
+    assert.doesNotMatch(publicText, /An API error occurred|missing_scope|needs updating/);
   } finally {
     await h.cleanup();
   }

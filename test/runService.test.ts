@@ -43,9 +43,17 @@ interface RecordedCall {
   args: Record<string, any>;
 }
 
-function fakeSlack(replies: unknown[] = []): { client: WebClient; calls: RecordedCall[] } {
+function fakeSlack(
+  replies: unknown[] = [],
+  options: { missingScopes?: boolean } = {},
+): { client: WebClient; calls: RecordedCall[] } {
   const calls: RecordedCall[] = [];
   let counter = 1_700_000_000;
+  const scopeError = (scope: string): Error =>
+    Object.assign(new Error("An API error occurred: missing_scope"), {
+      code: "slack_webapi_platform_error",
+      data: { ok: false, error: "missing_scope", needed: scope },
+    });
   const record = (method: string, args: Record<string, any>) => {
     calls.push({ method, args: args as Record<string, any> });
   };
@@ -80,6 +88,7 @@ function fakeSlack(replies: unknown[] = []): { client: WebClient; calls: Recorde
       },
       info: async (args: Record<string, any>) => {
         record("conversations.info", args);
+        if (options.missingScopes) throw scopeError("channels:read");
         return {
           ok: true,
           channel: {
@@ -111,6 +120,7 @@ function fakeSlack(replies: unknown[] = []): { client: WebClient; calls: Recorde
     users: {
       info: async (args: Record<string, any>) => {
         record("users.info", args);
+        if (options.missingScopes) throw scopeError("users:read");
         return {
           ok: true,
           user: { id: args.user, team_id: "T1", is_restricted: false },
@@ -118,6 +128,7 @@ function fakeSlack(replies: unknown[] = []): { client: WebClient; calls: Recorde
       },
       conversations: async (args: Record<string, any>) => {
         record("users.conversations", args);
+        if (options.missingScopes) throw scopeError("channels:read");
         return {
           ok: true,
           channels: [
@@ -161,6 +172,7 @@ async function makeService(
     token?: string | null;
     interactiveTimeoutMs?: number;
     replies?: unknown[];
+    missingScopes?: boolean;
   } = {},
 ) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "scb-run-"));
@@ -190,7 +202,9 @@ async function makeService(
   const userId = options.userId ?? "U1";
   if (options.token !== null) await users.setToken(userId, options.token ?? TOKEN);
 
-  const { client, calls } = fakeSlack(options.replies);
+  const { client, calls } = fakeSlack(options.replies, {
+    ...(options.missingScopes ? { missingScopes: true } : {}),
+  });
   const service = new RunService({
     client,
     query,
@@ -293,6 +307,69 @@ test("RunService: a normal run answers, accounts usage under the actual model, a
     assert.equal(h.usage.topModel("U1"), "claude-actual-model");
     assert.equal(h.usage.totalsFor("U1", "all").runs, 1);
     assert.equal(h.sessions.get(sessionKey("D1", "1.0", "U1"))?.sessionId, "sess-1");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("RunService: mentions, DMs and replies still answer when the new scopes are missing", async () => {
+  const seen: RunQueryParams[] = [];
+  const query: QueryFn = async (params) => {
+    seen.push(params);
+    return {
+      ok: true,
+      aborted: false,
+      text: "hello back",
+      sessionId: `sess-${seen.length}`,
+      totalCostUsd: null,
+      model: "claude-opus-5-5",
+      usage: usageSample(),
+      errorKind: "none",
+    };
+  };
+  const h = await makeService(query, { missingScopes: true });
+  try {
+    // A DM, a shared-channel mention, and a reply in an existing thread.
+    assert.equal((await h.service.runPrompt(promptArgs())).status, "ok");
+    assert.equal(
+      (
+        await h.service.runPrompt(
+          promptArgs({
+            channel: "C1",
+            threadTs: "2.0",
+            triggerTs: "2.0",
+            isDm: false,
+            channelType: "channel",
+          }),
+        )
+      ).status,
+      "ok",
+    );
+    assert.equal(
+      (
+        await h.service.runPrompt(
+          promptArgs({
+            channel: "C1",
+            threadTs: "2.0",
+            triggerTs: "2.1",
+            isDm: false,
+            channelType: "channel",
+          }),
+        )
+      ).status,
+      "ok",
+    );
+    assert.equal(seen.length, 3);
+
+    const posts = h.calls.filter((call) => call.method === "chat.postMessage");
+    const answers = posts.filter((call) => String(call.args.text).includes("hello back"));
+    assert.equal(answers.length, 3, "each run posts its answer");
+    const publicProblem = posts.find((call) =>
+      /approved list|Slack app needs updating|couldn't verify|not connected/i.test(
+        String(call.args.text),
+      ),
+    );
+    assert.equal(publicProblem, undefined, "no noisy or refusal message");
   } finally {
     await h.cleanup();
   }

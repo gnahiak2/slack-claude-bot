@@ -26,6 +26,8 @@
  * Slack event that started the run.
  */
 
+import { missingScopeMessage } from "./slackErrors.js";
+
 /** Slack conversation id: permissive but bounded (never a channel name). */
 export function isConversationId(value: string): boolean {
   return /^[A-Za-z0-9]{1,32}$/.test(value);
@@ -141,8 +143,11 @@ export async function checkChannelAccess(
   let facts: ChannelFacts;
   try {
     facts = await lookup.facts(channel);
-  } catch {
-    return deny("I couldn't check that conversation, so I won't use it.");
+  } catch (error) {
+    return deny(
+      missingScopeMessage(error) ??
+        "I couldn't check that conversation, so I won't use it.",
+    );
   }
 
   const kind = kindOfFacts(facts);
@@ -162,7 +167,9 @@ export async function checkChannelAccess(
       let guest: boolean | null;
       try {
         guest = await lookup.isGuest(run.userId);
-      } catch {
+      } catch (error) {
+        const scope = missingScopeMessage(error);
+        if (scope !== null) return deny(scope);
         guest = null;
       }
       if (guest === null) {
@@ -172,9 +179,12 @@ export async function checkChannelAccess(
     }
 
     if (needsMember) {
-      const member = await memberOrFalse(lookup, channel, run.userId);
-      if (member !== true) {
-        return deny("You're not a member of that channel, so I won't use it on your behalf.");
+      const member = await memberResult(lookup, channel, run.userId);
+      if (member.value !== true) {
+        return deny(
+          member.reason ??
+            "You're not a member of that channel, so I won't use it on your behalf.",
+        );
       }
     }
 
@@ -183,9 +193,11 @@ export async function checkChannelAccess(
 
   // Private channel or group DM: membership is checked against the full member
   // list, and the run must be somewhere the requester already trusts.
-  const member = await memberOrFalse(lookup, channel, run.userId);
-  if (member !== true) {
-    return deny("You're not a member of that conversation, so I won't use it.");
+  const member = await memberResult(lookup, channel, run.userId);
+  if (member.value !== true) {
+    return deny(
+      member.reason ?? "You're not a member of that conversation, so I won't use it.",
+    );
   }
 
   if (!runIsDm(run)) {
@@ -197,17 +209,29 @@ export async function checkChannelAccess(
   return { allowed: true, kind };
 }
 
-/** `isMember` where a thrown lookup is a denial, not an exception. */
+/**
+ * `isMember` where a thrown lookup is a denial, not an exception, and a
+ * missing-scope failure keeps its operator-facing explanation.
+ */
+async function memberResult(
+  lookup: AccessLookup,
+  channel: string,
+  userId: string,
+): Promise<{ value: boolean | null; reason: string | null }> {
+  try {
+    return { value: await lookup.isMember(channel, userId), reason: null };
+  } catch (error) {
+    return { value: null, reason: missingScopeMessage(error) };
+  }
+}
+
+/** The membership value only, for callers that just skip on failure. */
 async function memberOrFalse(
   lookup: AccessLookup,
   channel: string,
   userId: string,
 ): Promise<boolean | null> {
-  try {
-    return await lookup.isMember(channel, userId);
-  } catch {
-    return null;
-  }
+  return (await memberResult(lookup, channel, userId)).value;
 }
 
 /** How many membership probes list_channels will make for one run. */

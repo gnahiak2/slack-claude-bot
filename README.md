@@ -314,12 +314,15 @@ In Slack, run `/claude-login` and paste either a token from `claude setup-token`
 or a Claude Console API key. Then DM the bot, mention it in a channel, or attach
 a file.
 
-> **Credential note.** `claude setup-token` authenticates with a personal Claude
-> subscription, and Anthropic's terms may restrict using subscription
-> credentials through third-party or shared applications. For a shared or
-> team-wide bot, set `ALLOWED_CREDENTIAL_TYPES=api` and have each user paste a
-> **Console API key**, so usage is billed to the correct account under the API
-> terms. With `ALLOWED_CREDENTIAL_TYPES=api`, `/claude-login` refuses OAuth
+> **Credential note.** Subscription logins are supported and enabled by default
+> (`ALLOWED_CREDENTIAL_TYPES=oauth,api`), but Anthropic's terms
+> ([code.claude.com/docs/en/legal-and-compliance](https://code.claude.com/docs/en/legal-and-compliance.md))
+> don't appear to permit third-party apps to store subscription tokens or send
+> requests through Pro or Max plans for users. Using one that way could get an
+> account restricted. An API key is the supported way to connect: for a shared
+> or team-wide bot set `ALLOWED_CREDENTIAL_TYPES=api` and have each user paste a
+> **Claude Console API key**, so usage is billed to the correct account under the
+> API terms. With `ALLOWED_CREDENTIAL_TYPES=api`, `/claude-login` refuses OAuth
 > tokens and any previously stored OAuth token is refused at run time with a
 > re-login prompt (and the reverse for `ALLOWED_CREDENTIAL_TYPES=oauth`).
 
@@ -744,7 +747,7 @@ them. `.env` is loaded by Compose and holds non-secret values only.
 | `ALLOWED_MODELS` | opus, sonnet, haiku, fable | Comma-separated model ids and/or aliases that `/claude-model`, `!model` and `--model` accept. A typo fails startup. |
 | `ALLOWED_SLACK_USER_IDS` | unset | Comma-separated Slack user ids allowed to use the bot, on every surface (messages, commands, buttons, modals, reactions, Home). Unset allows anyone who can reach it. Logout and Disconnect stay available to everyone. |
 | `ADMIN_SLACK_USER_IDS` | unset | Comma-separated Slack user ids allowed to run `!stats all`. Unset means nobody. |
-| `ALLOWED_CREDENTIAL_TYPES` | `oauth,api` | Which credential shapes `/claude-login` accepts. Any other value fails startup. |
+| `ALLOWED_CREDENTIAL_TYPES` | `oauth,api` | Which credential shapes `/claude-login` accepts. Subscription (`oauth`) logins are supported and enabled by default, but Anthropic's terms don't appear to permit third-party apps to store subscription tokens or send requests through Pro or Max plans for users; an account could be restricted, and an API key is the supported way. Set `api` for an API-key-only bot. Any other value fails startup. |
 | `DATA_DIR` | `data` | Credential, session, uid, prefs and usage stores. |
 | `WORKSPACES_DIR` | `workspaces` | Per-user workspaces. |
 | `AGENT_STATE_DIR` | `agent-state` | Per-user `HOME`, `CLAUDE_CONFIG_DIR` and `TMPDIR`. |
@@ -991,7 +994,9 @@ Every user gets a Home tab built from their own data (Slack publishes Home views
 per `user_id`, so nobody sees anyone else's):
 
 - **Claude account.** Not connected: where to get a token and a **Connect**
-  button. Connected: which shape is stored, a masked preview (first 10
+  button, with a plain warning that subscription tokens appear not to be allowed
+  for third-party apps and that an API key is the supported way. Connected:
+  which shape is stored, a masked preview (first 10
   characters, `…`, last 4; a token shorter than 20 characters shows only `…` and
   the last 4) and when it was saved. **Replace token** opens the same modal as
   `/claude-login`; **Disconnect** deletes the record after a confirmation. A

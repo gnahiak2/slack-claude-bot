@@ -11,6 +11,19 @@
  * and used. Everything here is pure so it can be unit-tested without Slack.
  */
 
+/**
+ * Plain warning shown wherever someone can connect a subscription token.
+ *
+ * Anthropic's terms are the source of truth; this text does not claim to be
+ * legal advice. Keep it to two short sentences so it fits comfortably in a
+ * Slack modal, Home view and DM.
+ */
+export const SUBSCRIPTION_TERMS_WARNING =
+  "Anthropic's terms don't appear to permit third-party apps to store " +
+  "subscription tokens or send requests through Pro or Max plans for users, " +
+  "and an account could be restricted. An API key is the supported way to " +
+  "connect (https://code.claude.com/docs/en/legal-and-compliance.md).";
+
 export type CredentialType = "oauth" | "api";
 
 /** Which Claude credential env var a token maps to. */

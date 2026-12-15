@@ -1,6 +1,7 @@
 /** Shared result helpers for the in-process Slack tools. */
 
 import { redact } from "./redact.js";
+import { missingScopeMessage } from "./slackErrors.js";
 import { MAX_TOOL_CHARS, truncateText } from "./slackText.js";
 
 export interface SlackToolResult {
@@ -24,6 +25,11 @@ export function errorResult(reason: string): SlackToolResult {
 
 /** A short, redacted, URL-free error line. Never a stack trace. */
 export function toolErrorText(error: unknown): string {
+  // A missing scope is an operator problem, not a request problem: say exactly
+  // that the Slack app has to be reinstalled instead of echoing an API code.
+  const scope = missingScopeMessage(error);
+  if (scope !== null) return scope;
+
   const raw = error instanceof Error ? error.message : String(error);
   const clean = raw.replace(/https?:\/\/\S+/g, "[url]").replace(/\s+/g, " ").trim();
   return truncateText(redact(clean), 300) || "That failed.";

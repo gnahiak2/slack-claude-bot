@@ -20,6 +20,7 @@ import type { types } from "@slack/bolt";
 
 import type { ConnectorSummary } from "./connectors.js";
 import {
+  SUBSCRIPTION_TERMS_WARNING,
   type CredentialKind,
   type CredentialType,
   describeAllowedCredentialTypes,
@@ -327,12 +328,17 @@ function accountBlocks(state: HomeState): types.KnownBlock[] {
   const credential = state.credential;
 
   switch (credential.state) {
-    case "not_connected":
-      return [
+    case "not_connected": {
+      const blocks: types.KnownBlock[] = [
         section("*Claude account*\nNot connected."),
         context(
           "Get a token with `claude setup-token` on your computer, or use a Claude Console API key. Then press *Connect*.",
         ),
+      ];
+      if (state.allowed.has("oauth")) {
+        blocks.push(context(SUBSCRIPTION_TERMS_WARNING));
+      }
+      blocks.push(
         actions(
           button({
             actionId: HOME_CONNECT_ACTION_ID,
@@ -341,7 +347,9 @@ function accountBlocks(state: HomeState): types.KnownBlock[] {
             value: "connect",
           }),
         ),
-      ];
+      );
+      return blocks;
+    }
 
     case "connected": {
       const saved = formatSavedAt(credential.savedAt);
@@ -350,9 +358,14 @@ function accountBlocks(state: HomeState): types.KnownBlock[] {
           ? "Connected with a Claude subscription token."
           : "Connected with an API key.";
       const preview = `Token \`${safePreview(credential.masked)}\``;
-      return [
+      const blocks: types.KnownBlock[] = [
         section(`*Claude account*\n${what}`),
         context(saved ? `${preview} · saved ${saved}` : preview),
+      ];
+      if (credential.kind === "oauth_token") {
+        blocks.push(context(SUBSCRIPTION_TERMS_WARNING));
+      }
+      blocks.push(
         actions(
           button({
             actionId: HOME_CONNECT_ACTION_ID,
@@ -367,7 +380,8 @@ function accountBlocks(state: HomeState): types.KnownBlock[] {
             confirm: DISCONNECT_CONFIRM,
           }),
         ),
-      ];
+      );
+      return blocks;
     }
 
     case "unavailable":
