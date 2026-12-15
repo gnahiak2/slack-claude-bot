@@ -1,0 +1,100 @@
+# Slack app manifest for socket-mode usage.
+#
+# Create the app with:
+#   https://api.slack.com/apps -> "Create New App" -> "From an app manifest"
+#
+# Slash commands are part of the manifest schema (features.slash_commands).
+# Socket Mode apps route them over the WebSocket, so no request `url` is needed.
+#
+# Then install the app and copy the xoxb (OAuth & Permissions) and xapp
+# (Basic Information -> App-Level Token with connections:write) tokens.
+
+display_information:
+  name: Claude
+  description: Talk to Claude in Slack, each user on their own Claude credential.
+  background_color: "#2C2D30"
+
+features:
+  bot_user:
+    display_name: Claude
+    always_online: false
+  # The Home tab is a per-user dashboard (credential, model, sessions). It is
+  # published with views.publish, which needs no scope of its own; the
+  # app_home_opened event below is what tells the bot to (re)build it.
+  app_home:
+    home_tab_enabled: true
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  slash_commands:
+    - command: /claude-login
+      description: Connect your own Claude credential
+      usage_hint: "[opens a modal]"
+      should_escape: false
+    - command: /claude-logout
+      description: Delete your stored Claude credential
+      should_escape: false
+    - command: /claude-reset
+      description: Clear all of your stored thread sessions
+      should_escape: false
+    - command: /claude-model
+      description: Show or change the Claude model your messages use
+      usage_hint: "[alias or model id, or `default`]"
+      should_escape: false
+
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      # Thread history, used to give a user's first reply in a thread the
+      # earlier conversation as context. Requires reinstalling the app.
+      - channels:history
+      - groups:history
+      - im:history
+      - mpim:history
+      - chat:write
+      - commands
+      - im:read
+      - im:write
+      # Download user attachments (message file_share / mentions with files).
+      - files:read
+      # --- Slack tools (src/slackTools.ts) ---------------------------------
+      # conversations.info / conversations.members / users.conversations, i.e.
+      # knowing which conversations exist and who is in them. Every access
+      # decision is checked against these.
+      - channels:read
+      - groups:read
+      - mpim:read
+      # get_user: display name, title and timezone only. Also tells the bot
+      # whether a requester is a Slack guest, which tightens the access rules.
+      - users:read
+      # add_reaction (current thread only).
+      - reactions:write
+      # Read reactions so a requester's thumbs-down on a Claude reply can mute
+      # that thread (reaction_added events).
+      - reactions:read
+      # send_file: files.uploadV2 of a file from the requester's workspace.
+      - files:write
+      # Note: the live activity block and text streaming only need chat:write
+      # (already above). assistant.threads.setStatus is attempted through the
+      # compatibility bridge with chat:write and is treated as optional; the
+      # activity block works in every conversation without an agent surface.
+
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_mention
+      - message.im
+      # The Home tab: republished on every open (and after every change).
+      - app_home_opened
+      # Channel/group thread messages: `!` commands, muted threads, opt-in
+      # thread replies where Claude already answered, and (in auto mode) the
+      # classified top-level questions. Everything else is ignored.
+      - message.channels
+      - message.groups
+      # A thumbs-down reaction by the requester on a Claude reply mutes the thread.
+      - reaction_added
+  interactivity:
+    is_enabled: true
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

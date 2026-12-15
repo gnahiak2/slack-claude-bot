@@ -7,7 +7,7 @@ import "./keepAlive.js";
  * hosted-MCP flow needs a set of user scopes. Re-applying an app manifest is a
  * separate, manual step (and `agent_view` cannot be undone), so this bot must
  * start and work — DMs, channel mentions, `!` commands — against the app that is
- * actually installed, using the manifest from `origin/main`.
+ * actually installed, using the manifest from before the agent view.
  *
  * The test reads that old manifest with git, tells the fake Slack API "this is
  * what the installed app can do", starts the real bot against it, and drives a
@@ -16,7 +16,8 @@ import "./keepAlive.js";
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -75,17 +76,16 @@ function supportedMethods(scopes: string[]): Set<string> {
 }
 
 test("the new code starts and answers DMs and mentions with the old manifest installed", async () => {
-  const old = spawnSync("git", ["show", "origin/main:slack-manifest.yaml"], {
-    cwd: ROOT,
-    encoding: "utf8",
-  });
-  assert.equal(old.status, 0, old.stderr);
-  const scopes = botScopesOf(old.stdout);
+  const oldManifest = readFileSync(
+    path.join(ROOT, "test/fixtures/manifest-before-agent-view.yaml"),
+    "utf8",
+  );
+  const scopes = botScopesOf(oldManifest);
   assert.ok(scopes.length > 5, scopes.join(","));
   // The point of the test: the installed app does not have the new scope, the
   // new event, or the new features.
   assert.equal(scopes.includes("assistant:write"), false);
-  assert.ok(!old.stdout.includes("agent_view"), "the old manifest has no agent_view");
+  assert.ok(!oldManifest.includes("agent_view"), "the old manifest has no agent_view");
 
   const supported = supportedMethods(scopes);
 
