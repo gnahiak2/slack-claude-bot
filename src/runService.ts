@@ -90,6 +90,7 @@ import { buildResearchPrompt, researchReportPath } from "./research.js";
 import type { ScheduleStore } from "./schedules.js";
 import { SlackAccessLookup } from "./slackApi.js";
 import { markdownToMrkdwn, replyChunks, splitForSlack } from "./slackFormat.js";
+import { SLACK_MCP_SERVER_NAME, type SlackMcpProxy } from "./slackMcpProxy.js";
 import { SLACK_SERVER_NAME, createSlackTools } from "./slackTools.js";
 import { pluginsForRun } from "./skills.js";
 import {
@@ -207,6 +208,25 @@ export interface RunServiceDeps {
   interactiveTimeoutMs?: number;
   /** Scheduled run wall-clock limit (default 30 minutes). */
   scheduledTimeoutMs?: number;
+  /**
+   * Builds this run's proxy to Slack's hosted MCP server for the requester's
+   * own Slack account. Returns null when the user has not connected it.
+   */
+  slackMcp?:
+    | ((args: {
+        userId: string;
+        channel: string;
+        threadTs: string;
+        inRequesterDm: boolean;
+        scheduled: boolean;
+        signal: AbortSignal;
+        client: WebClient;
+        approvals: ApprovalRegistry;
+        /** Slack's view of a conversation, for the public-only read rule. */
+        facts: (channelId: string) => Promise<"public" | "private" | "mpim" | "im" | null>;
+        log: (message: string) => void;
+      }) => Promise<SlackMcpProxy | null>)
+    | undefined;
 }
 
 function describeUploads(ts: string, saved: SavedUpload[]): string {
@@ -955,6 +975,7 @@ export class RunService {
     });
     let unwatchApprovals: () => void = () => undefined;
     let startedDeadline = false;
+    let slackProxy: SlackMcpProxy | null = null;
 
     try {
       await live.start();
@@ -989,6 +1010,32 @@ export class RunService {
         onSchedulesChanged: this.deps.onSchedulesChanged,
         log,
       });
+
+      // The requester's own Slack account, when they connected one: an
+      // in-process proxy to Slack's hosted MCP server. Built for scheduled runs
+      // too (they may read, never write). Any failure means the run simply has
+      // no Slack-account tools: never a half-configured server.
+      if (this.deps.slackMcp) {
+        try {
+          slackProxy = await this.deps.slackMcp({
+            userId,
+            channel,
+            threadTs,
+            inRequesterDm: direct,
+            scheduled: scheduled === true,
+            signal: live.controller.signal,
+            client,
+            approvals,
+            facts: async (channelId: string) => {
+              const facts = await access.facts(channelId);
+              return facts.kind;
+            },
+            log,
+          });
+        } catch (err) {
+          log(`Slack account tools not loaded for user=${userId}: ${publicErrorText(err)}`);
+        }
+      }
 
       // This user's enabled remote MCP connectors, merged with the in-process
       // Slack tools. Never shared with another user's run.
@@ -1031,6 +1078,7 @@ export class RunService {
           : never
         : never> = {
         [SLACK_SERVER_NAME]: tools.server,
+        ...(slackProxy ? { [SLACK_MCP_SERVER_NAME]: slackProxy.server } : {}),
         ...connectorConfigs,
       };
 
@@ -1094,7 +1142,7 @@ export class RunService {
         },
         abortController: live.controller,
         mcpServers,
-        extraTools: tools.allowedTools,
+        extraTools: [...tools.allowedTools, ...(slackProxy?.toolNames ?? [])],
         ...(plugins.length > 0 ? { plugins } : {}),
         ...(approvalController
           ? {
@@ -1136,7 +1184,22 @@ export class RunService {
           ? { ...result.usage, costUsd }
           : result.usage;
 
-      if (result.sessionId && (result.ok || result.aborted)) {
+      // Slack's Real-time Search terms say retrieved data must not be stored or
+      // copied. The bot never persists a tool result, but the CLI writes its
+      // own session transcript into the user's private config directory, which
+      // the bot deliberately cannot read or delete. The practical mitigation is
+      // to not keep or resume the session for a run that used search: the next
+      // message in that thread starts a fresh session instead of carrying the
+      // retrieved text forward.
+      const usedSearch = slackProxy?.usedSearch() === true;
+      if (usedSearch) {
+        await sessions.delete(key).catch(() => false);
+        log(
+          `thread ${threadKey} used Slack search user=${userId}: session not kept (Real-time Search terms)`,
+        );
+      }
+
+      if (result.sessionId && (result.ok || result.aborted) && !usedSearch) {
         await sessions.set(key, result.sessionId, userId, triggerTs);
         log(
           `thread ${threadKey} ${result.aborted ? "stopped" : "ok"} user=${userId} uid=${uid} model=${reportedModel} session=${result.sessionId.slice(0, 8)} cost=${costLabel}`,
@@ -1292,6 +1355,11 @@ export class RunService {
     } finally {
       if (startedDeadline) deadline.cancel();
       unwatchApprovals();
+      if (slackProxy) {
+        await slackProxy.close().catch((err: unknown) => {
+          log(`could not close the Slack account proxy for ${threadKey}: ${publicErrorText(err)}`);
+        });
+      }
       if (this.deps.knowledge) {
         await clearKnowledgeSnapshot({
           uid,
