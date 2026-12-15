@@ -3,7 +3,9 @@
 #
 #   scripts/container-test/run.sh new          build slack-claude-bot:hotfix-test from the working tree, run race + functional + knowledge + classifier + Slack MCP token isolation
 #                                              (with SKIP_BUILD=1 it uses $IMAGE as it is; CI builds once)
-#   scripts/container-test/run.sh old <ref>    build the same tag from git ref <ref> and run only the race (expected to FAIL)
+#   scripts/container-test/run.sh old <ref>    build the same tag from git ref <ref> and run only the
+#                                              race, which must fail: exit 0 means the race was not
+#                                              reproduced.
 #
 # Uses only the tag slack-claude-bot:hotfix-test and throw-away volumes
 # (scb-hotfix-*); never touches :latest, the running bot or its volumes.
@@ -62,7 +64,19 @@ old)
     git -C "$ROOT" archive "$REF" | tar -x -C "$TMP"
     docker build -q -t "$IMAGE" "$TMP" >/dev/null
     rm -rf "$TMP"
-    echo "== race (old code $REF, ${SECONDS_RACE}s) =="
+    echo "== race (old code $REF, ${SECONDS_RACE}s; expected to FAIL) =="
+    # The race must lose on this ref: test.mjs exits 3 when the canary changed.
+    # Exit 0 would mean the bug was not reproduced, so the demonstration proved
+    # nothing; anything else is a crash. Both fail this mode.
+    set +e
     run scb-hotfix-race -e STOP_ON_HIT=1 --entrypoint node "$IMAGE" /test/test.mjs race "$SECONDS_RACE"
+    code=$?
+    set -e
+    cleanup
+    if [ "$code" -ne 3 ]; then
+        echo "FAIL  the image built from $REF did not fail the race as expected (exit $code, want 3)" >&2
+        exit 1
+    fi
+    echo "PASS  the image built from $REF fails the race as expected (exit 3, canary touched)"
     ;;
 esac

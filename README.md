@@ -1931,7 +1931,7 @@ loads real b6f3a80 store files from `test/fixtures/b6f3a80/`.
 | Job | What it does |
 | --- | --- |
 | `test` | `npm ci`, the typecheck, the full test suite and the TypeScript build |
-| `container` | Builds the image once and runs the container suites against it: the upload race, the privilege layout and its migration, the channel-knowledge snapshots, the classifier sandbox and the Slack MCP token isolation. Then an upgrade and rollback against the release that is live before this push: the image built from `origin/production` seeds throw-away volumes, this build reads and extends that data, and the `origin/production` image reads what this build left behind. Both commit SHAs are printed |
+| `container` | Builds the image once and runs the container suites against it: the upload race, the privilege layout and its migration, the channel-knowledge snapshots, the classifier sandbox and the Slack MCP token isolation. Then an upgrade and rollback against the release that is live before this push: the baseline image seeds throw-away volumes, this build reads and extends that data, and the baseline image reads what this build left behind. Both commit SHAs are printed. The baseline is the commit the public health route reports as live when that is a full SHA that git can place in `origin/production`'s history, and `origin/production` itself otherwise (with the reason logged). A startup only counts as passing when the bot reaches Slack and is refused there: the fatal `invalid_auth` line and exit code 1 are both required, so an early exit, a hang or a network failure fails the job |
 | `promote` | Only on a push to `main`, and only after `test` and `container` pass: fast-forwards the `production` branch |
 | `verify-deploy` | Only on a push to `main`, after `promote`: waits until the deployed commit answers from the public health route |
 
@@ -1981,10 +1981,12 @@ Two more workflows run without any secret:
 - `.github/workflows/security.yml` reviews dependency changes on pull requests
   and scans the repository and its history with gitleaks (the only allowlisted
   values are the fake tokens the tests use, each limited to one file and one
-  literal in `.gitleaks.toml`). It also scans the built image with Trivy twice:
-  one pass fails the run on a fixable CRITICAL finding, and a second, never
-  failing pass lists HIGH and CRITICAL findings whether or not a fix exists, so
-  the unfixed ones stay visible.
+  exact value in `.gitleaks.toml`; a longer token containing one of them is
+  still reported). It also scans the built image with Trivy twice: one pass
+  fails the run on a fixable CRITICAL finding, and a second, never failing pass
+  lists HIGH and CRITICAL findings whether or not a fix exists, so the unfixed
+  ones stay visible. That second pass also runs when the blocking pass failed,
+  and is skipped only when the image could not be built.
 
 Nothing scheduled promotes, deploys or changes `production`.
 

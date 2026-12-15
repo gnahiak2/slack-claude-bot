@@ -40,9 +40,10 @@ jobs:
   # agent), and that the data layout of the image in production still loads in
   # this build and can be rolled back to. Every suite uses throw-away container
   # names, volumes and fixed fake tokens; none needs a real Slack or Claude
-  # credential or any other secret. The upgrade baseline is origin/production,
-  # the release that is live before `promote`, so a push to main is compared
-  # against the previous release rather than against itself.
+  # credential or any other secret. The upgrade baseline is the commit the
+  # public health route says is live (falling back to origin/production), so a
+  # push to main is compared against the previous release rather than against
+  # itself, and a commit production names but Coolify never ran is not used.
   container:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -59,12 +60,49 @@ jobs:
           IMAGE: slack-claude-bot:ci
           SKIP_BUILD: "1"
         run: scripts/container-test/run.sh new
-      - name: Upgrade from the live release (origin/production) and roll back
+      # The baseline is the commit the public health route says is live, not only
+      # what origin/production names: if an earlier verify-deploy failed,
+      # production can point at a commit Coolify never ran. The response is
+      # untrusted, so it is used only when it is exactly 40 lower-case hex
+      # characters and git confirms it is in production's history; otherwise the
+      # step falls back to origin/production and says why.
+      - name: Upgrade from the live release and roll back
         env:
           NEW_IMAGE: slack-claude-bot:ci
           OLD_IMAGE: slack-claude-bot:production-baseline
-          OLD_REF: origin/production
-        run: scripts/container-test/upgrade.sh
+          PRODUCTION_REF: origin/production
+          HEALTH_URL: https://api.gnahiak2.dev/claude/healthz
+        run: |
+          set -euo pipefail
+
+          # Only the commit field, never the raw response. An empty value covers
+          # both "no answer" and "no commit yet".
+          live="$(curl -fsS -m 10 "$HEALTH_URL" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)"
+
+          baseline="$PRODUCTION_REF"
+          reason="the health route has not reported a commit yet"
+          if [ -n "$live" ]; then
+            if [[ ! "$live" =~ ^[0-9a-f]{40}$ ]]; then
+              reason="the health route reported a value that is not a 40-character lower-case SHA"
+            elif ! git cat-file -e "${live}^{commit}" 2>/dev/null \
+                 && ! git fetch --no-tags --quiet origin "$live" 2>/dev/null; then
+              reason="the health route reported a commit this clone cannot see"
+            elif ! git merge-base --is-ancestor "$live" "$PRODUCTION_REF" 2>/dev/null; then
+              reason="the commit the health route reports is not in $PRODUCTION_REF's history"
+            else
+              baseline="$live"
+              reason=""
+            fi
+          fi
+
+          if [ -n "$reason" ]; then
+            echo "Baseline: $PRODUCTION_REF ($(git rev-parse --short "$PRODUCTION_REF")) because $reason."
+          else
+            echo "Baseline: $live, the commit the health route says is live."
+          fi
+
+          OLD_REF="$baseline" NEW_IMAGE="$NEW_IMAGE" OLD_IMAGE="$OLD_IMAGE" \
+            scripts/container-test/upgrade.sh
 
   # Coolify deploys the `production` branch. It only ever moves forward to a
   # commit on main that passed the jobs above.
@@ -147,7 +185,8 @@ jobs:
             body="$(curl -fsS -m 10 "$HEALTH_URL" 2>/dev/null || true)"
             live="$(printf '%s' "$body" | jq -r '.commit // empty' 2>/dev/null || true)"
 
-            if ! printf '%s' "$live" | grep -Eq '^[0-9a-f]{40}$'; then
+            # Anchored on the whole value: a multi-line answer cannot pass.
+            if [[ ! "$live" =~ ^[0-9a-f]{40}$ ]]; then
               if [ -z "$body" ]; then
                 problem="the health endpoint did not answer"
               else
