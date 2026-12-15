@@ -21,6 +21,15 @@ services:
       - ./data:/app/data
       - ./workspaces:/app/workspaces
       - ./agent-state:/app/agent-state
+    # Read-only root filesystem: code, node_modules and /usr cannot be modified
+    # at runtime, even by root. Everything that must be written is one of the
+    # volumes above (data, workspaces, agent-state - including every agent's
+    # HOME, CLAUDE_CONFIG_DIR and TMPDIR) or the tmpfs below.
+    read_only: true
+    tmpfs:
+      # Scratch space for the bot's node process and any tool that falls back
+      # to /tmp. Per-agent TMPDIR lives in agent-state/<uid>/tmp, not here.
+      - /tmp:mode=1777,size=256m
     restart: unless-stopped
     init: true
     mem_limit: 2g

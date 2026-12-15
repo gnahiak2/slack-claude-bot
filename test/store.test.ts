@@ -7,6 +7,7 @@ import path from "node:path";
 import { sealV1 } from "../src/crypto.ts";
 import { parseKeysFile } from "../src/keys.ts";
 import {
+  CorruptStoreError,
   SessionStore,
   UserStore,
   readJsonFile,
@@ -294,3 +295,57 @@ test("SessionStore: counts only the sessions a user owns", async () => {
   assert.equal(store.countForUser("U2"), 1);
 });
 
+
+test("readJsonFile: a missing file is empty (ENOENT)", async () => {
+  const dir = await tempDir();
+  assert.equal(await readJsonFile(path.join(dir, "nope.json")), null);
+});
+
+test("readJsonFile: a corrupt file is kept as .corrupt-<ts> (0600) and the read refuses", async () => {
+  const dir = await tempDir();
+  const file = path.join(dir, "users.json");
+  const bad = '{"version":1,"users":{"U1":';
+  await fs.writeFile(file, bad, { mode: 0o600 });
+
+  await assert.rejects(
+    readJsonFile(file),
+    (err: unknown) =>
+      err instanceof CorruptStoreError &&
+      err.backupPath !== null &&
+      /not valid JSON/.test(err.message),
+  );
+
+  // The original stays in place, so a restart cannot silently start empty.
+  assert.equal(await fs.readFile(file, "utf8"), bad);
+  const copies = (await fs.readdir(dir)).filter((n) => n.startsWith("users.json.corrupt-"));
+  assert.equal(copies.length, 1);
+  const copy = path.join(dir, copies[0]!);
+  assert.equal(await fs.readFile(copy, "utf8"), bad);
+  assert.equal((await fs.stat(copy)).mode & 0o777, 0o600);
+
+  // And it keeps refusing on every start, without piling up identical copies.
+  await assert.rejects(readJsonFile(file), CorruptStoreError);
+  await assert.rejects(readJsonFile(file), CorruptStoreError);
+  assert.equal(
+    (await fs.readdir(dir)).filter((n) => n.startsWith("users.json.corrupt-")).length,
+    1,
+  );
+});
+
+test("UserStore.init: corrupt users.json is not treated as empty and is never overwritten", async () => {
+  const dir = await tempDir();
+  const file = path.join(dir, "users.json");
+  await fs.writeFile(file, "{truncated", { mode: 0o600 });
+
+  const store = new UserStore(file, ringOf("k1"));
+  await assert.rejects(store.init(), CorruptStoreError);
+  assert.equal(await fs.readFile(file, "utf8"), "{truncated");
+});
+
+test("SessionStore.init: corrupt sessions.json refuses to start", async () => {
+  const dir = await tempDir();
+  const file = path.join(dir, "sessions.json");
+  await fs.writeFile(file, "", { mode: 0o600 });
+  const store = new SessionStore(file);
+  await assert.rejects(store.init(), CorruptStoreError);
+});

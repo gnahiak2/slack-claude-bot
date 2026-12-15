@@ -1,5 +1,5 @@
 import { promises as fs } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 
 import {
@@ -117,21 +117,85 @@ export async function ensureFileMode(path: string, mode = 0o600): Promise<boolea
   return true;
 }
 
+/**
+ * A store file exists but is not valid JSON. The bot refuses to start rather
+ * than treat it as empty, because the next write would overwrite every record.
+ * `backupPath` is a 0600 copy kept for recovery; the original is left in place.
+ */
+export class CorruptStoreError extends Error {
+  constructor(
+    readonly filePath: string,
+    readonly backupPath: string | null,
+    cause?: unknown,
+  ) {
+    super(
+      `${filePath} is not valid JSON, so the bot will not start with it (starting empty would ` +
+        `overwrite every record on the next write). ` +
+        (backupPath
+          ? `A copy was kept at ${backupPath} and the original was left untouched. `
+          : `No backup copy could be made. `) +
+        `Restore a good copy of the file (or move it away on purpose to start empty), then restart.`,
+      cause === undefined ? undefined : { cause },
+    );
+    this.name = "CorruptStoreError";
+  }
+}
+
+/** Copy the unreadable bytes to `<path>.corrupt-<timestamp>` (0600, never overwritten). */
+async function keepCorruptCopy(path: string, raw: string): Promise<string | null> {
+  // A restart loop must not pile up identical copies: reuse one that matches.
+  try {
+    const prefix = `${basename(path)}.corrupt-`;
+    for (const name of await fs.readdir(dirname(path))) {
+      if (!name.startsWith(prefix)) continue;
+      const existing = join(dirname(path), name);
+      if ((await fs.readFile(existing, "utf8").catch(() => null)) === raw) return existing;
+    }
+  } catch {
+    // fall through and write a new copy
+  }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const copy = `${path}.corrupt-${stamp}${attempt === 0 ? "" : `-${attempt}`}`;
+    try {
+      const handle = await fs.open(copy, "wx", 0o600);
+      try {
+        await handle.writeFile(raw, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      return copy;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") continue;
+      return null;
+    }
+  }
+  return null;
+}
+
 export async function readJsonFile<T>(path: string): Promise<T | null> {
   // Enforce the 0600 rule before the contents (which may be credentials) are
   // read into memory.
   await ensureFileMode(path, 0o600);
 
+  let raw: string;
   try {
-    const raw = await fs.readFile(path, "utf8");
+    raw = await fs.readFile(path, "utf8");
+  } catch (err) {
+    // ENOENT means "no store yet": start empty. Anything else is a real error.
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+
+  try {
     return JSON.parse(raw) as T;
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return null;
-    // A truncated/corrupt store (e.g. killed mid-write on an old image) must
-    // not stop the bot: callers treat null as "start empty".
-    if (err instanceof SyntaxError) return null;
-    throw err;
+    if (!(err instanceof SyntaxError)) throw err;
+    // Never return null here: callers would start empty and the next write
+    // would destroy the records that are still in this file.
+    throw new CorruptStoreError(path, await keepCorruptCopy(path, raw), err);
   }
 }
 

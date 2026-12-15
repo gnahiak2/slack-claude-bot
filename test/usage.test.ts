@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import type { AgentUsage } from "../src/events.ts";
-import { writeJsonAtomic } from "../src/store.ts";
+import { CorruptStoreError, writeJsonAtomic } from "../src/store.ts";
 import {
   USAGE_RETENTION_DAYS,
   UsageStore,
@@ -227,17 +227,13 @@ test("usage: workspace totals and the top users are aggregated per user", async 
   assert.equal(store.totalsFor("U404", "all").runs, 0);
 });
 
-test("usage: a corrupt file starts empty instead of failing startup", async () => {
+test("usage: a corrupt file refuses to start and is left in place", async () => {
   const file = await tempFile();
   await fs.writeFile(file, "{ not json", { mode: 0o600 });
 
   const store = new UsageStore(file);
-  await store.init();
-  assert.equal(store.totalsFor("U1", "all").runs, 0);
-
-  await store.record("U1", entry());
-  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
-  assert.equal(store.totalsFor("U1", "all").runs, 1);
+  await assert.rejects(store.init(), CorruptStoreError);
+  assert.equal(await fs.readFile(file, "utf8"), "{ not json");
 });
 
 test("usage: unsafe user ids are refused and unknown days read as zero", async () => {

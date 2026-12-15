@@ -121,6 +121,21 @@ root-only, so read it with `sudo cat data/users.json` (the values are sealed
 anyway). Under rootless or userns-remapped Docker those per-user files show up
 on the host as subuids (e.g. `102000`); that is expected.
 
+Root only ever touches a per-user directory itself (`workspaces/<id>`,
+`agent-state/<uid>`: lstat, chown, chmod), never what is inside, because those
+are agent-writable. Work inside them (creating `home/`, `claude/`, `tmp/`,
+`uploads/`, writing files) is done by a helper running as that uid. A workspace
+owned by some other uid (an old shared-uid install) is refused with a message
+telling you to `chown -R` it offline instead of being walked as root.
+
+The root filesystem is read-only (`read_only: true`) with a `/tmp` tmpfs; every
+other writable path is one of the three volumes. If a custom setup needs
+another writable path, add a tmpfs or volume for it in `docker-compose.yml`.
+
+A store file under `data/` that is not valid JSON makes the bot refuse to start
+(a copy is kept as `<name>.corrupt-<timestamp>`, mode 0600, and the original is
+left in place); restore a good copy and restart.
+
 The container runs as root **only** so it can chown each user's directories and
 drop to that user's uid when it starts the Claude CLI; it keeps four
 capabilities (`SETUID`, `SETGID`, `SETPCAP`, `CHOWN`) and `no-new-privileges`.
@@ -675,9 +690,16 @@ docker/claude-as-agent  setpriv launcher that becomes AGENT_UID before exec'ing 
   the prompt.
 - **Attachments**: up to 10 files per message, 25 MB each, downloaded from
   `url_private_download` and stored in
-  `workspaces/<slackUserId>/uploads/<messageTs>/` with sanitized names. The bot
-  can write there but cannot read the files back; the user's agent uid owns
-  them (mode 0600).
+  `workspaces/<slackUserId>/uploads/<messageTs>/` with sanitized names. The
+  bot (root) never writes inside a user's workspace itself, because that uid can
+  swap directories for symlinks at any moment. Each file is downloaded into
+  memory and written by a short helper that runs as the user's own uid (same
+  `setpriv` flags as `claude-as-agent`, no shell, data on stdin, no secrets in
+  its environment) with `O_CREAT|O_EXCL|O_NOFOLLOW`. `uploads/` and its
+  per-message directories are ordinary user-owned directories (0700, files
+  0600). On upgrade, an old bot-owned `uploads/` is renamed to
+  `uploads.legacy-<time>-<id>` (still readable by the agent) and a fresh one
+  is created; nothing is walked or chowned as root.
 - **Agent**: `permissionMode: "bypassPermissions"` with
   `allowDangerouslySkipPermissions: true`, `settingSources: []`, tools limited to
   Read/Write/Edit/Glob/Grep/Bash/WebSearch/WebFetch, `cwd` = the user's
@@ -767,7 +789,7 @@ data/prefs.json      slackUserId -> chosen model and stats-footer mode (not secr
 data/usage.json      per-user token/cost usage: UTC daily buckets (90 days), per model,
                      all time (numbers and model ids only, 0600)
 workspaces/<id>/     per-user cwd (<uid>:0 0710)
-workspaces/<id>/uploads/<messageTs>/  downloaded attachments (<uid>:0 0710, files 0600)
+workspaces/<id>/uploads/<messageTs>/  downloaded attachments (<uid>:<uid> 0700, files 0600)
 agent-state/<uid>/home/    HOME (<uid>:<uid> 0700)
 agent-state/<uid>/claude/  CLAUDE_CONFIG_DIR + transcripts (<uid>:<uid> 0700)
 agent-state/<uid>/tmp/     TMPDIR (<uid>:<uid> 0700)
