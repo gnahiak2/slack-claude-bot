@@ -29,6 +29,7 @@ import {
 } from "./models.js";
 import type { RunRegistry } from "./live.js";
 import type { SlackAccountDeps } from "./commandRuntime.js";
+import { slackDisconnectMessage } from "./slackConnect.js";
 import { logoutUser } from "./logout.js";
 import type { PrefsStore } from "./prefs.js";
 import type { ScheduleStore } from "./schedules.js";
@@ -119,8 +120,8 @@ export function registerSlashCommands(deps: SlashCommandsDeps): void {
         ? ":wave: Your stored Claude credential has been deleted."
         : "You don't have a stored Claude credential.",
     ];
-    if (result.slackRemoved) {
-      lines.push(":disconnect: Your Slack account connection was revoked and deleted too.");
+    if (result.slack !== null && result.slack.state !== "none") {
+      lines.push(`:disconnect: ${slackDisconnectMessage(result.slack)}`);
     }
     if (result.pausedSchedules > 0) {
       lines.push(

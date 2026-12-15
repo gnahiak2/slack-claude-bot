@@ -59,6 +59,7 @@ import { loadRuntimeSecrets, loadOptionalSecret } from "./secrets.js";
 import { SerialQueue } from "./serialQueue.js";
 import { shutdownRuntime } from "./shutdown.js";
 import { registerAllowedUserGate } from "./slackGate.js";
+import { UNKNOWN_IDENTITY, canPinWorkspace, fetchBotIdentity } from "./botIdentity.js";
 import {
   OAuthStateStore,
   authorizeUrl,
@@ -67,12 +68,18 @@ import {
   resolveSlackOAuthConfig,
   revokeUserToken,
 } from "./slackOAuth.js";
+import {
+  PendingRevocationStore,
+  PendingRevoker,
+  disconnectSlackAccount,
+} from "./slackRevocations.js";
 import { SlackUserTokenStore } from "./slackUserTokens.js";
 import { createSlackMcpProxy } from "./slackMcpProxy.js";
 import { SlackAccessLookup } from "./slackApi.js";
 import { checkChannelAccess } from "./slackAccess.js";
 import type { SlackAccountDeps } from "./commandRuntime.js";
 import {
+  MessagesTabGate,
   contextChannelId,
   publishSuggestedPrompts,
   suggestedPrompts,
@@ -99,6 +106,7 @@ const FILES = {
   connectorPermissions: "connector-permissions.json",
   knowledge: "knowledge.json",
   slackTokens: "slack-tokens.json",
+  slackRevocations: "slack-pending-revocations.json",
 } as const;
 
 installUnhandledRejectionHandler();
@@ -228,6 +236,11 @@ async function main(): Promise<void> {
         }
       : {}),
   });
+  const slackRevocations = new PendingRevocationStore(
+    file(FILES.slackRevocations),
+    secrets.keys,
+    { log },
+  );
   const replies = new ReplyRegistry();
   await Promise.all([
     users.init(),
@@ -243,6 +256,7 @@ async function main(): Promise<void> {
     connectorPermissions.init(),
     knowledge.init(),
     slackTokens.init(),
+    slackRevocations.init(),
   ]);
 
   const prunedSessions = await sessions.pruneUnused().catch((err: unknown) => {
@@ -279,6 +293,59 @@ async function main(): Promise<void> {
   });
   const client = app.client;
 
+  // -- Slack's hosted MCP server: the callback server ----------------------
+  //
+  // Bound here, before Bolt connects and long before any agent run: a run that
+  // offers Slack's tools must have a live callback behind them. A port that
+  // cannot be bound turns the whole feature off (the bot keeps working without
+  // Slack's hosted tools) instead of failing startup.
+  const slackStates = new OAuthStateStore();
+  const oauthConfig = slackOAuth.enabled ? slackOAuth.config : null;
+  let slackOAuthUsable = slackOAuth.enabled;
+  let oauthServer: ReturnType<typeof createOAuthCallbackServer> | null = null;
+  if (oauthConfig !== null) {
+    try {
+      oauthServer = createOAuthCallbackServer({
+        config: oauthConfig,
+        states: slackStates,
+        onConnected: async ({ binding, token }) => {
+          // A reconnect replaces the token this user uses from now on. A grant
+          // that is already queued for revocation is a *different* token and
+          // must keep being retried, so nothing is removed here.
+          await slackTokens.set(binding.userId, token);
+        },
+        inUse: async ({ accessToken }) =>
+          (await slackTokens.findByAccessToken(accessToken).catch(() => null)) !== null,
+        log,
+      });
+      await oauthServer.listen();
+      log(`slack oauth: callback server listening on port ${oauthConfig.port}`);
+    } catch (err) {
+      log(
+        `slack oauth: callback server could not start (${publicErrorText(err)}); Slack's hosted-MCP tools are off for this run`,
+      );
+      oauthServer = null;
+      slackOAuthUsable = false;
+    }
+  }
+
+  /**
+   * Revoke grants whose revocation Slack has not confirmed yet: immediately at
+   * startup, then on a sweep, with exponential backoff per record. Stopped at
+   * shutdown.
+   */
+  const revocationRunner = new PendingRevoker({
+    store: slackRevocations,
+    revoke: (args) => revokeUserToken(args),
+    ...(oauthConfig !== null
+      ? {
+          refresh: (refreshToken: string) =>
+            refreshUserToken({ config: oauthConfig, refreshToken }),
+        }
+      : {}),
+    log,
+  });
+
   const runs = new RunRegistry();
   const runQueue = new RunQueue({
     maxRuns: maxConcurrentRuns,
@@ -307,20 +374,59 @@ async function main(): Promise<void> {
 
   // -- Slack's hosted MCP server (each user's own Slack account) ------------
 
-  const slackStates = new OAuthStateStore();
-
   /** A usable token for one user, refreshed under the store's per-user lock. */
   const freshSlackToken = async (userId: string) => {
     const fresh = await slackTokens.ensureFresh(userId);
     return fresh.ok ? fresh.bundle : null;
   };
 
+  /**
+   * `auth.test`, retried while the workspace is unknown.
+   *
+   * Nothing may issue a connect link before this answers: the link pins the
+   * workspace (`team=`) and the OAuth `state` is bound to it. A later call
+   * repairs the identity without a restart, which is why this is not just a
+   * startup step.
+   */
+  let botUserName = "";
+  let identityAttempt: Promise<ReturnType<typeof botIdentity>> | null = null;
+  async function ensureBotIdentity(): Promise<ReturnType<typeof botIdentity>> {
+    if (canPinWorkspace(botIdentity())) return botIdentity();
+    if (identityAttempt !== null) return identityAttempt;
+    identityAttempt = fetchBotIdentity({
+      call: () => client.auth.test(),
+      log,
+    })
+      .then((identity) => {
+        if (identity.userName.length > 0) botUserName = identity.userName;
+        if (identity.userId.length > 0) botUserId = identity.userId;
+        if (identity.teamId.length > 0) botTeamId = identity.teamId;
+        if (identity.enterpriseId.length > 0) botEnterpriseId = identity.enterpriseId;
+        return botIdentity();
+      })
+      .catch(() => ({ ...UNKNOWN_IDENTITY }))
+      .finally(() => {
+        identityAttempt = null;
+      });
+    return identityAttempt;
+  }
+
   const slackAccount: SlackAccountDeps = {
-    enabled: slackOAuth.enabled,
+    enabled: slackOAuthUsable,
     status: (userId) => slackTokens.status(userId),
     createConnectUrl: async (userId) => {
-      if (!slackOAuth.enabled) return null;
-      const identity = botIdentity();
+      if (!slackOAuthUsable || oauthConfig === null) {
+        return { ok: false as const, reason: "disabled" as const };
+      }
+      const identity = await ensureBotIdentity();
+      if (!canPinWorkspace(identity)) {
+        // Refuse rather than let Slack pick a workspace: a link that does not
+        // pin the workspace cannot be checked against the state afterwards.
+        log(
+          `slack oauth: not issuing a connect link for user=${userId}: the bot's workspace is still unknown (auth.test failed)`,
+        );
+        return { ok: false as const, reason: "workspace-unknown" as const };
+      }
       const existing = await freshSlackToken(userId);
       const { state } = slackStates.issue({
         userId,
@@ -328,17 +434,36 @@ async function main(): Promise<void> {
         enterpriseId: identity.enterpriseId,
         ...(existing?.appId ? { appId: existing.appId } : {}),
       });
-      return authorizeUrl(slackOAuth.config, state);
+      return { ok: true as const, url: authorizeUrl(oauthConfig, state, { team: identity.teamId }) };
     },
     disconnect: async (userId) => {
-      // Prefer a usable (possibly refreshed) token so revocation actually works.
-      const bundle = (await freshSlackToken(userId)) ?? (await slackTokens.get(userId));
-      const removed = await slackTokens.delete(userId);
-      const revoked = bundle ? await revokeUserToken({ token: bundle.accessToken }) : false;
-      log(
-        `slack oauth: disconnected user=${userId} (revoked=${revoked}, existed=${removed})`,
-      );
-      return { revoked, removed };
+      // Prefer a usable (possibly refreshed) token: an expired access token
+      // cannot be revoked, and a refused refresh means Slack already dropped
+      // the grant.
+      const existed = slackTokens.has(userId);
+      const fresh = await slackTokens.ensureFresh(userId).catch(() => null);
+      const bundle = fresh?.ok === true ? fresh.bundle : await slackTokens.get(userId);
+      if (existed && bundle === null && !slackTokens.has(userId)) {
+        // The refresh was rejected, which deletes the record: the grant is gone.
+        await slackRevocations.remove(userId).catch(() => false);
+        log(`slack oauth: disconnected user=${userId}; the grant was already revoked`);
+        return { state: "revoked", removed: true, revoked: true, existed: true };
+      }
+      return disconnectSlackAccount({
+        userId,
+        existed: existed || bundle !== null,
+        bundle,
+        remove: () => slackTokens.delete(userId),
+        pending: slackRevocations,
+        revoke: (args) => revokeUserToken(args),
+        ...(oauthConfig !== null
+          ? {
+              refresh: (refreshToken: string) =>
+                refreshUserToken({ config: oauthConfig, refreshToken }),
+            }
+          : {}),
+        log,
+      });
     },
   };
 
@@ -355,7 +480,7 @@ async function main(): Promise<void> {
     facts: (channelId: string) => Promise<"public" | "private" | "mpim" | "im" | null>;
     log: (message: string) => void;
   }) => {
-    if (!slackOAuth.enabled) return null;
+    if (!slackOAuthUsable) return null;
     if (!slackTokens.has(args.userId)) return null;
     return createSlackMcpProxy({
       client: args.client,
@@ -378,12 +503,19 @@ async function main(): Promise<void> {
    * at a public channel they are a member of.
    */
   const contextChannelByUser = new Map<string, string>();
+  /**
+   * The Messages tab reports an open every time it is shown. The cooldown stops
+   * a re-open from redoing the work, and the cache below stops a Slack lookup
+   * that was already made from being made again.
+   */
+  const messagesTab = new MessagesTabGate();
 
   async function refreshSuggestedPrompts(args: {
     userId: string;
     channelId: string;
     contextChannelId: string | null;
   }): Promise<void> {
+    if (!messagesTab.allow(args.userId)) return;
     const channel =
       args.contextChannelId ?? contextChannelByUser.get(args.userId) ?? null;
     if (args.contextChannelId !== null) {
@@ -393,31 +525,37 @@ async function main(): Promise<void> {
     }
     let contextChannel: { id: string; name: string } | null = null;
     if (channel !== null && /^[CG][A-Z0-9]{1,31}$/.test(channel)) {
-      const identity = botIdentity();
-      const lookup = new SlackAccessLookup(client, {
-        teamId: identity.teamId,
-        enterpriseId: identity.enterpriseId,
-      });
-      try {
-        const decision = await checkChannelAccess(
-          {
-            userId: args.userId,
-            channel: args.channelId,
-            channelType: "im",
-          },
-          { channel, requireMembership: true },
-          lookup,
-        );
-        if (decision.allowed && decision.kind === "public") {
-          const facts = await lookup.facts(channel);
-          contextChannel = { id: channel, name: facts.name ?? channel };
+      const cached = messagesTab.lookup(args.userId, channel);
+      if (cached !== undefined) {
+        contextChannel = cached.channel;
+      } else {
+        const identity = botIdentity();
+        const lookup = new SlackAccessLookup(client, {
+          teamId: identity.teamId,
+          enterpriseId: identity.enterpriseId,
+        });
+        try {
+          const decision = await checkChannelAccess(
+            {
+              userId: args.userId,
+              channel: args.channelId,
+              channelType: "im",
+            },
+            { channel, requireMembership: true },
+            lookup,
+          );
+          if (decision.allowed && decision.kind === "public") {
+            const facts = await lookup.facts(channel);
+            contextChannel = { id: channel, name: facts.name ?? channel };
+          }
+        } catch {
+          contextChannel = null;
         }
-      } catch {
-        contextChannel = null;
+        messagesTab.remember(args.userId, channel, contextChannel);
       }
     }
 
-    const slackStatus = slackOAuth.enabled
+    const slackStatus = slackOAuthUsable
       ? await slackTokens.status(args.userId).catch(() => null)
       : null;
     let scheduleCount = 0;
@@ -440,7 +578,7 @@ async function main(): Promise<void> {
     }
 
     const prompts = suggestedPrompts({
-      slackEnabled: slackOAuth.enabled,
+      slackEnabled: slackOAuthUsable,
       slackConnected: slackStatus?.state === "connected",
       slackScopesComplete:
         slackStatus?.state === "connected" && slackStatus.missingScopes.length === 0,
@@ -995,41 +1133,23 @@ async function main(): Promise<void> {
 
   // -- lifecycle ------------------------------------------------------------
 
+  // A record whose revocation Slack has not confirmed is retried immediately
+  // (and then on a sweep), before any Slack traffic starts.
+  revocationRunner.start();
+
   await app.start();
 
-  try {
-    const identity = await app.client.auth.test();
-    botUserId = (identity.user_id as string | undefined) ?? "";
-    botTeamId = identity.team_id ?? "";
-    botEnterpriseId = ((identity as { enterprise_id?: string }).enterprise_id ?? "").trim();
+  {
+    const identity = await fetchBotIdentity({ call: () => client.auth.test(), log });
+    botUserId = identity.userId || botUserId;
+    botUserName = identity.userName || botUserName;
+    botTeamId = identity.teamId || botTeamId;
+    botEnterpriseId = identity.enterpriseId || botEnterpriseId;
     log(
-      `connected as ${identity.user ?? "unknown"} (${botUserId || "unknown id"}, team=${botTeamId || "unknown"}${botEnterpriseId ? `, enterprise=${botEnterpriseId}` : ""})`,
+      `connected as ${botUserName || "unknown"} (${botUserId || "unknown id"}, team=${botTeamId || "unknown"}${botEnterpriseId ? `, enterprise=${botEnterpriseId}` : ""}${
+        canPinWorkspace(identity) ? "" : ", workspace unknown: connect links wait for auth.test"
+      })`,
     );
-  } catch (err) {
-    log(`auth.test failed: ${publicErrorText(err)}`);
-  }
-
-  // The OAuth callback server starts only when the feature is configured, after
-  // Bolt is connected, so no callback can arrive before the bot knows its own
-  // team/enterprise. A port that cannot be bound disables the feature rather
-  // than the bot.
-  let oauthServer: ReturnType<typeof createOAuthCallbackServer> | null = null;
-  if (slackOAuth.enabled) {
-    try {
-      oauthServer = createOAuthCallbackServer({
-        config: slackOAuth.config,
-        states: slackStates,
-        onConnected: async ({ binding, token }) => {
-          await slackTokens.set(binding.userId, token);
-        },
-        log,
-      });
-      await oauthServer.listen();
-      log(`slack oauth: callback server listening on port ${slackOAuth.config.port}`);
-    } catch (err) {
-      log(`slack oauth: callback server could not start: ${publicErrorText(err)}`);
-      oauthServer = null;
-    }
   }
 
   if (schedulesEnabled) {
@@ -1055,6 +1175,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     log(`received ${signal}, shutting down`);
     queuedNotices.stop();
+    revocationRunner.stop();
     const cancelledQueued = runQueue.cancelAll();
     if (cancelledQueued > 0) log(`shutdown: cancelled ${cancelledQueued} queued run(s)`);
     if (oauthServer) await oauthServer.close().catch(() => undefined);

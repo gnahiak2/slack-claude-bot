@@ -8,6 +8,7 @@ import { log, logError } from "./logging.js";
 import { MemoryStore } from "./memory.js";
 import { ScheduleStore } from "./schedules.js";
 import { loadKeyRing } from "./secrets.js";
+import { PendingRevocationStore } from "./slackRevocations.js";
 import { SlackUserTokenStore } from "./slackUserTokens.js";
 import { UserStore } from "./store.js";
 import type { RotationReport } from "./store.js";
@@ -18,8 +19,9 @@ import type { RotationReport } from "./store.js";
  * Re-encrypts every sealed store with the active key (the last key line in the
  * keys file): credentials (`users.json`), memory notes (`memory.json`),
  * schedule prompts (`schedules.json`), channel instructions (`channels.json`),
- * connector URLs/auth headers (`connectors.json`) and Slack account tokens
- * (`slack-tokens.json`). It prints counts per
+ * connector URLs/auth headers (`connectors.json`), Slack account tokens
+ * (`slack-tokens.json`) and grants still waiting to be revoked
+ * (`slack-pending-revocations.json`). It prints counts per
  * store only — never a token, note, prompt, instruction, URL or header value,
  * never key material — and exits non-zero if any record still uses an old key
  * or cannot be decrypted.
@@ -95,6 +97,11 @@ export async function rotateKeys(options: RotateKeysOptions = {}): Promise<numbe
   const slackTokens = new SlackUserTokenStore(path.join(dataDir, "slack-tokens.json"), keys, {
     log: write,
   });
+  const slackRevocations = new PendingRevocationStore(
+    path.join(dataDir, "slack-pending-revocations.json"),
+    keys,
+    { log: write },
+  );
   await Promise.all([
     users.init(),
     memory.init(),
@@ -102,6 +109,7 @@ export async function rotateKeys(options: RotateKeysOptions = {}): Promise<numbe
     channels.init(),
     connectors.init(),
     slackTokens.init(),
+    slackRevocations.init(),
   ]);
 
   const reports: Array<{ label: string; report: RotationReport }> = [
@@ -111,6 +119,7 @@ export async function rotateKeys(options: RotateKeysOptions = {}): Promise<numbe
     { label: "channels:", report: await channels.rotateAll() },
     { label: "connectors:", report: await connectors.rotateAll() },
     { label: "slack-tokens:", report: await slackTokens.rotateAll() },
+    { label: "slack-pending-revocations:", report: await slackRevocations.rotateAll() },
   ];
 
   for (const entry of reports) {

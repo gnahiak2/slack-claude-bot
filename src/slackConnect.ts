@@ -10,6 +10,7 @@
 import type { types } from "@slack/bolt";
 
 import { redact } from "./redact.js";
+import type { SlackDisconnectResult } from "./slackRevocations.js";
 import type { SlackTokenStatus } from "./slackUserTokens.js";
 
 export const HOME_SLACK_CONNECT_ACTION_ID = "claude_home_slack_connect";
@@ -64,6 +65,35 @@ const DISCONNECT_CONFIRM = {
   confirm: "Disconnect",
   deny: "Cancel",
 } as const;
+
+/**
+ * How to remove the app's access from Slack's side, for the user themselves.
+ * Slack gives users no per-app "connected apps" page, but removing the app —
+ * which workspace admins do under **Settings → Manage apps** — revokes every
+ * token it holds, including the user's.
+ */
+export const SLACK_REVOKE_ACCESS_HINT =
+  "To make sure it is gone now, remove this app's access in Slack: a workspace admin can remove the app under Settings → Manage apps, which revokes every token it holds.";
+
+/**
+ * The honest wording for one disconnect. Only `revoked` may say "revoked": the
+ * other cases mean the bot deleted its copy of the token while Slack has not
+ * confirmed it is dead.
+ */
+export function slackDisconnectMessage(result: SlackDisconnectResult): string {
+  switch (result.state) {
+    case "revoked":
+      return ":white_check_mark: Your Slack connection was revoked in Slack and deleted here.";
+    case "pending":
+      return `:warning: I deleted your Slack connection here, but Slack did not confirm the revocation (the request failed or was rate limited), so the token may still work. I'll keep retrying in the background. ${SLACK_REVOKE_ACCESS_HINT}`;
+    case "unreadable":
+      return `:warning: I deleted your Slack connection here, but the stored token could not be read, so I could not revoke it. ${SLACK_REVOKE_ACCESS_HINT}`;
+    case "failed":
+      return `:warning: I deleted your Slack connection here, the revocation failed, and I could not even queue a retry. ${SLACK_REVOKE_ACCESS_HINT}`;
+    default:
+      return "You had no Slack connection stored.";
+  }
+}
 
 /** One plain line describing the connection (also used by `!status`). */
 export function slackStatusLine(state: SlackAccountState): string {
@@ -176,15 +206,27 @@ export function slackAccountBlocks(state: SlackAccountState): types.KnownBlock[]
   return blocks;
 }
 
+/** Why a connect link could not be issued (worth saying out loud). */
+export type SlackConnectFailure = "disabled" | "workspace-unknown";
+
+export type SlackConnectLink = { ok: true; url: string } | { ok: false; reason: SlackConnectFailure };
+
 /**
  * The private message that carries the authorization link. A plain URL button
  * keeps the link out of the message text (so it cannot be copied into a public
  * channel by an unfurl) and Slack marks it as external.
  */
-export function slackConnectMessage(url: string): { text: string; blocks: types.KnownBlock[] } {
+export function slackConnectMessage(link: SlackConnectLink): { text: string; blocks: types.KnownBlock[] } {
+  const url = link.ok ? link.url : "";
   const safeUrl = /^https:\/\/[^\s]+$/.test(url) ? url : "";
+  const unavailable =
+    link.ok === false && link.reason === "workspace-unknown"
+      ? "I can't create a connect link yet: I don't know which Slack workspace I'm in (Slack's auth.test is not answering). Try again in a moment."
+      : "The connect link is not configured on this deployment.";
   return {
-    text: "Connect your Slack account: open the link to authorise this app to act as you.",
+    text: link.ok
+      ? "Connect your Slack account: open the link to authorise this app to act as you."
+      : unavailable,
     blocks: [
       section(
         "*Connect your Slack account*\nThis lets me search and read Slack as you, and do writes only after you approve them.",
@@ -206,7 +248,7 @@ export function slackConnectMessage(url: string): { text: string; blocks: types.
               ],
             },
           ]
-        : [context("The connect link is not configured on this deployment.")]),
+        : [context(unavailable)]),
     ],
   };
 }

@@ -697,11 +697,33 @@ bot starts exactly as before, logs one line and listens on nothing.
    plus `/healthz` in both forms, so a proxy that strips the prefix works too.
    Everything else is a 404.
 
+**The manifest update is optional for the bot, not for the feature.** The new
+manifest entries — `features.agent_view`, `settings.is_mcp_enabled`,
+`assistant:write`, the `app_context_changed` subscription and the 31 user scopes
+— are what the hosted-MCP flow and the agent view need. A bot running with the
+*old* manifest still starts, answers DMs, mentions and `!` commands
+(`test/legacyManifest.test.ts` proves that against `origin/main`'s manifest), but
+`!slack connect` has no scopes to ask for and the Messages-tab prompts are
+silent. Apply the manifest once you are ready: `agent_view` cannot be switched
+back afterwards (see "Rolling back" below).
+
 The authorization URL is `https://slack.com/oauth/v2_user/authorize` with the
-user scopes, the exact `redirect_uri` and a `state`; the code is exchanged at
+user scopes, the exact `redirect_uri`, a `state` and the documented `team`
+parameter; the code is exchanged at
 `https://slack.com/api/oauth.v2.user.access` as a **confidential client** (id and
 secret in HTTP Basic auth). PKCE is deliberately not used: enabling it on a
 Slack app cannot be undone, and this client can keep a secret.
+
+`team` pins the workspace the user authorizes against (Slack documents it as a
+hint and drops it silently when the user has no session there, so the exchange
+response is still the source of truth). The bot only issues a link once
+`auth.test` has told it its own workspace: until then `!slack connect` replies
+that the workspace is still unknown, and `auth.test` is retried (three attempts,
+then again on the next request) rather than falling back to "any workspace the
+user is signed in to". On Enterprise Grid an org-level grant reports
+`team: null` with `is_enterprise_install: true`, and a member may authorize a
+different workspace of the same organization; both are accepted, while a
+different organization, a different user or a different app is still refused.
 
 ### Connecting, and what the callback guarantees
 
@@ -716,16 +738,29 @@ channel, or a DM when Slack refuses one there.
 - After the exchange the token's `user_id`, team/enterprise and `app_id` are
   checked against that binding. A mismatch **revokes the token with
   `auth.revoke` and stores nothing**, so nobody can attach another person's
-  account to theirs. The matched app on the first connect comes from the
-  confidential-client exchange itself.
+  account to theirs — unless that exact token is already stored for another
+  user, in which case it is left alone (revoking a working connection would break
+  it). The matched app on the first connect comes from the confidential-client
+  exchange itself.
 - Consent denial (`error=access_denied`), a failed exchange and a storage failure
   each show a small static page and change nothing. A partial grant is stored and
   reported: `!slack` and the Home tab list the missing scopes.
-- The callback server has size (2 KB URL) and time (5 s) limits, a per-address
-  and global rate limit, security headers (`default-src 'none'` CSP, `nosniff`,
-  `no-referrer`, `DENY`, `no-store`), **no cookies and no HSTS** (the host may be
-  shared), and never logs a query string, a code or a token. Every page is a
-  fixed string: nothing from the request is reflected.
+- The callback server has size (2 KB URL) and time limits (5 s for headers and
+  the request, 15 s for the whole exchange, 64 simultaneous connections), a cap
+  of four exchanges in flight, security headers (`default-src 'none'` CSP,
+  `nosniff`, `no-referrer`, `DENY`, `no-store`), **no cookies and no HSTS** (the
+  host may be shared), and never logs a query string, a code or a token. Every
+  page is a fixed string: nothing from the request is reflected.
+- **Junk cannot starve real callbacks.** A request is only charged against the
+  callback budget once it carries a live, single-use `state` — one hash and one
+  in-memory lookup — and the budget is keyed by the Slack user inside that state.
+  Wrong paths, missing states and guessed states are answered and dropped
+  without spending anything. It is deliberately *not* keyed by the socket
+  address (behind a proxy that is always the proxy's) and never by
+  `X-Forwarded-For` (client-supplied). The port is also bound before Bolt
+  connects, so no agent run can start while the callback server is missing; a
+  port that cannot be bound turns the feature off (with one log line) instead of
+  crashing the bot.
 
 Tokens are sealed with the existing per-user v2 envelope under their own purpose
 (`slack-user-token:<slackUserId>`), so a sealed Slack token cannot be opened as
@@ -733,10 +768,43 @@ a Claude credential or moved to another user, and rotation covers them
 (`npm run rotate-keys`, store `slack-tokens.json`). If Slack returns a refresh
 token, it is used when the access token is near expiry under a per-user lock
 (one refresh at a time, and the rotated refresh token is persisted); a refresh
-that returns another user's token or a revoked grant deletes the record.
-`/claude-logout` and **Disconnect** revoke and delete it too. Nothing here enables
-bot-token rotation (`token_rotation_enabled: false` stays, because expiring the
-bot token would break the bot).
+that returns another user's token or a revoked grant deletes the record. Every
+record carries a change **generation**: a reconnect or a disconnect bumps it, so
+a refresh that was already in flight cannot overwrite a newer connection,
+delete it, or resurrect a disconnected one. `/claude-logout` and
+**Disconnect** revoke and delete it too. Nothing here enables bot-token
+rotation (`token_rotation_enabled: false` stays, because expiring the bot token
+would break the bot).
+
+#### Disconnect: always deleted, not always revoked
+
+Deleting the stored token is immediate; revoking it with Slack is a network call
+that can fail (an outage, a timeout, a rate limit) and `auth.revoke` saying the
+token is already gone is a success, not a failure. So:
+
+- **Deleted and revoked** — Slack confirmed it. This is the only case the bot
+  describes as "revoked".
+- **Deleted, revocation unconfirmed** — the grant is kept, sealed under its own
+  purpose-bound id (`slack-pending-revocation:<slackUserId>`, so the ciphertext
+  can never be opened as a Slack token or anything else), in
+  `data/slack-pending-revocations.json`. Nothing but the retry loop ever reads
+  it, and it is only ever used to call `auth.revoke`. Retries start at boot and
+  are swept every minute with exponential backoff (30 s, 1 m, 2 m … capped at
+  6 h) for up to 30 days; an expired access token with a refresh token is
+  refreshed first so there is a live token to revoke, and a refresh Slack
+  rejects means the grant is already gone. The record is rotated by
+  `npm run rotate-keys` like every other sealed store.
+- **Deleted, token unreadable** — there was nothing revocable.
+
+In every non-confirmed case the bot says so, in `!slack`, `/claude-logout` and
+the App Home Disconnect (as a DM), and tells the user how to remove the app's
+access from Slack's side: a workspace admin removes the app under **Settings →
+Manage apps**, which revokes every token it holds for the workspace.
+
+There is one pending record per user: reconnecting does **not** cancel it (that
+grant is a different token and keeps being retried), but disconnecting twice
+before the first revocation succeeds replaces the older entry with the newer
+token — the older one then needs the admin path. That is logged.
 
 ### What the agent gets, and what it never gets
 
@@ -766,20 +834,53 @@ Details:
   this build does **not** know — renamed, new, or changed by Slack — counts as a
   **write**, so a server-side change can never become an unapproved action.
 - Outside the DM, a channel read must name a conversation id that
-  `conversations.info` reports as public; a channel **name** (`#general`), a DM
-  or group-DM id, a user id (which reads DM history), a message permalink and an
-  `in:`/`with:` search selector are all refusals, because their visibility cannot
-  be established here.
-- Private search, private files, canvases, lists and full user profiles are
-  DM-only.
-- Every write posts an approval card with the **full arguments** and the note
-  that it runs as the requester, with **no "always allow"** button, and the
-  connection is re-checked after approval: a disconnect in between means nothing
-  runs. If the arguments cannot all fit on one card, the call is refused rather
-  than approved blind.
+  `conversations.info` reports as public; a channel **name** (`#general`), a
+  DM/group-DM id, a user id (which reads DM history) and a message permalink
+  whose channel cannot be verified are refusals. Inside the requester's own DM
+  with the bot, reading a DM or group DM by id is allowed — that is where
+  private content belongs.
+- Private search, private files, canvases, lists, to-dos and list comments, and
+  full user profiles are DM-only.
+- **Public search is allow-listed by tokenizer.** Outside the DM only `from:`,
+  `before:`, `after:`, `on:`, `during:` and `has:` may appear as modifiers;
+  anything else — `in:`, `with:`, `to:`, `is:`, an invented one — is refused
+  however it is written (quoted, bracketed, negated, any case), and every
+  separate filter argument is checked the same way (`channel_ids`, `user_ids`,
+  `channel_types`, `content_types` may only name public channels/messages/files;
+  an unknown filter argument is refused).
+- **Returned search results are checked again.** Outside the DM, a result whose
+  channel type or id shows a non-public conversation is dropped, and one whose
+  channel cannot be determined is dropped too. If nothing can be verified the
+  whole result is withheld, so a search can never relay private content into a
+  channel even if the remote server ignores the filters.
+- **Arguments must be in the tool's forwarded schema**, at any depth: an
+  undeclared argument is rejected before anything is sent, and a tool whose
+  schema is missing or malformed is not offered at all (the other tools are
+  unaffected). Descriptions are capped at 2,000 characters. Policy inspection
+  matches parameter names case-insensitively, so `Channel_ID` is still a channel.
+- Every write posts an approval card with the note that it runs as the
+  requester, with **no "always allow"** button, and the connection is re-checked
+  after approval: a disconnect in between means nothing runs. If the arguments
+  cannot all fit on one card, the call is refused rather than approved blind.
+- The card shows the workspace, every channel/user id **resolved to its name**
+  next to the id (`Channel: #general (C1)`, `User: @alice (U2)` — including
+  mentions inside the message), the message text **exactly as it will be sent
+  with its real line breaks**, and then the full arguments as JSON. Resolving is
+  bounded (six ids, two seconds each) and best effort: if a lookup fails the id
+  is shown alone.
+- **If redaction would change anything on the card, the write is refused.** The
+  bot never shows an approval for something different from what it would send: an
+  argument that looks like a credential means "nothing was sent".
 - Results are wrapped as untrusted data (never instructions), redacted, and
   capped at 12,000 characters. Remote calls have a 120 s timeout, the tool list a
-  10 s one, and a dropped Streamable-HTTP session is reconnected once.
+  10 s one.
+- **Retries are safe by construction.** A *read* that fails because the
+  connection or the Streamable-HTTP session died is reconnected and retried
+  once; a read's tool-level error is not retried. A *write* is **never** retried:
+  once the request may have reached Slack, a second attempt could post the same
+  approved message twice. Instead the model is told that the outcome is
+  **unknown** and that it must check Slack before trying again, and the user gets
+  a short thread note saying the same, because only they can see what landed.
 
 ### Slack's Real-time Search terms, and what this bot does about them
 
@@ -790,16 +891,37 @@ session transcript under `agent-state/<uid>/claude`, inside that user's private
 config directory — the bot cannot read or delete it by design (it has no
 capability to enter another uid's directory).
 
-The practical mitigation implemented here: **a run that used any `slack_search_*`
-tool does not keep its session** (and deletes any stored one), so the retrieved
-text is not carried into later turns by this bot and the next message in that
-thread starts fresh. The tradeoff is that follow-up questions after a Slack search
-lose conversation context (ask again, or send `!restart` yourself; it is logged as
-`used Slack search: session not kept`). What remains: the CLI's own transcript
-file still exists in the user's private directory until they clear their Claude
-state (`/claude-reset`, `!restart` or removing `agent-state/<uid>`), and Slack
-search results are of course visible to Anthropic as part of the model request,
-as any prompt is.
+Which tools count was checked against the docs, not assumed: the Real-time
+Search API (`assistant.search.context`) covers messages, files, channels **and
+users**, so `slack_search_public`, `slack_search_public_and_private`,
+`slack_search_channels` and `slack_search_users` count. `slack_search_emojis`
+does **not**: it lists the workspace's custom emoji through `emoji:read`
+(`emoji.list`), returns no retrieved conversation data and is not part of that
+API, so a run that only listed emoji keeps its session.
+
+For the tools that do count, the mitigation implemented here: **a run that used
+one does not keep its session** (and deletes any stored one), so the retrieved
+text is not carried into later turns by this bot. Two options were investigated
+and rejected: the transcript lives in the user's own `CLAUDE_CONFIG_DIR` and
+editing it would mean the bot entering another uid's private directory (which it
+deliberately cannot do), and "resume the pre-search session" is the same session
+— the search call and its results were appended to it.
+
+So the conversation is not lost silently either:
+
+- the run that used search ends with one short note saying the session was not
+  kept and that the next message will read the thread back from Slack;
+- a per-thread mark (not a session) remembers the thread, so the next message in
+  it is answered with the thread's history fetched from Slack — the earlier
+  conversation is still visible to the model — and `thread` participation still
+  answers there;
+- the mark also means the bot does not have to guess: it knows a drop happened
+  there rather than starting blank.
+
+What remains: the CLI's own transcript file still exists in the user's private
+directory until they clear their Claude state (`/claude-reset`, `!restart` or
+removing `agent-state/<uid>`), and Slack search results are of course visible to
+Anthropic as part of the model request, as any prompt is.
 
 ### What users see, and data sent to Slack
 
@@ -818,6 +940,10 @@ as any prompt is.
   labels, and generic starters. A prompt never contains a private channel name or
   memory content. If Slack rejects the call (missing `assistant:write`, a plan
   without the feature, static prompts configured) it is silent.
+  - **Opens are cheap.** Slack reports the tab on every open, so the bot has a
+    30 s per-user cooldown (a re-open does no work) and caches the context-channel
+    verification per user and channel for five minutes, including a "not public"
+    answer. A tab switch no longer turns into a fresh `conversations.info` call.
   - **Slash commands do not work inside the agent's Messages-tab threads**: Slack
     delivers those messages as plain DM messages, so `/claude-login` and friends
     only work from a channel or the bot's DM composer. Use `!model`, `!status`,
@@ -995,6 +1121,42 @@ version, or has a valid-JSON shape this build does not understand
 (`CorruptStoreError` / `InvalidStoreError`). Treating such a file as empty would
 overwrite every record on the next write. Files written by the last released
 schema still load; `test/storeValidation.test.ts` checks that with fixtures.
+
+Files this bot adds or extends:
+
+| File | What it holds |
+| --- | --- |
+| `data/slack-tokens.json` | One sealed user token per connected Slack account (purpose `slack-user-token:<user>`) |
+| `data/slack-pending-revocations.json` | Grants whose revocation Slack has not confirmed (purpose `slack-pending-revocation:<user>`), with attempts and the next retry |
+| `data/sessions.json` | Thread sessions, plus a `threads` map of threads the bot has taken part in (and whether a session was dropped there because Slack search was used). The extra section is optional, so an older build reads the file unchanged |
+
+Both Slack stores are encrypted, checked for mode 0600 and covered by
+`npm run rotate-keys`.
+
+### Rolling back (code or manifest)
+
+Rolling the **code** back is safe for the stores above, but three things are not
+symmetric:
+
+1. **Disconnect first, or the operator revokes.** A user's Slack token lives in
+   Slack until it is revoked. If the new code is rolled back to an older image,
+   the pending-revocation retry loop stops existing with it, so any grant it had
+   not managed to revoke is left in Slack with nothing retrying it. Before a
+   rollback, have affected users run `!slack disconnect` (or `/claude-logout`) and
+   check that the bot says it was revoked; for anything left unconfirmed, a
+   workspace admin removes the app under **Settings → Manage apps**, which
+   revokes every token it holds.
+2. **`features.agent_view` cannot be reversed.** Once a manifest with
+   `agent_view` has been applied, Slack does not allow switching that app back to
+   the older `assistant_view`. A manifest rollback is therefore not a way back
+   from the agent view: keep it, or create a new app if you need the old
+   experience.
+3. **The OAuth callback carries a single-use code in its URL.** The bot never
+   logs a query string, but a proxy in front of it (Traefik and friends) may log
+   the access line, including `?code=…&state=…`. Those values are single use and
+   the code expires after ten minutes, but treat proxy access logs for the
+   callback path as sensitive and keep their retention short. The exchange is
+   still protected by the client secret, which is never in a URL.
 
 ## Models
 
@@ -1312,8 +1474,9 @@ Rotation is append-only:
 2. Re-encrypt everything now. This covers every sealed store:
    credentials (`data/users.json`), memory notes (`data/memory.json`), schedule
    prompts (`data/schedules.json`), channel instructions (`data/channels.json`),
-   connector URLs/auth headers (`data/connectors.json`) and Slack account tokens
-   (`data/slack-tokens.json`):
+   connector URLs/auth headers (`data/connectors.json`), Slack account tokens
+   (`data/slack-tokens.json`) and unconfirmed revocations
+   (`data/slack-pending-revocations.json`):
 
    ```sh
    npm run build && npm run rotate-keys
@@ -1502,6 +1665,8 @@ data/connectors.json per-user connectors; URL and header sealed (AAD user+connec
 data/connector-permissions.json  per-user always-allowed connector tools (0600)
 data/slack-tokens.json   per-user Slack account tokens (access + refresh, scopes, team/org/app)
                          as v2 records, purpose-bound AAD slack-user-token:<userId> (0600)
+data/slack-pending-revocations.json  grants waiting to be revoked (access/refresh, attempts,
+                         next retry), AAD slack-pending-revocation:<userId> (0600)
 data/knowledge.json  channel knowledge metadata (0600)
 data/knowledge/<channel>/<id>  knowledge file bytes, root-only 0600
 workspaces/<id>/     per-user cwd (<uid>:0 0710)
@@ -1632,13 +1797,20 @@ transcripts) and can be deleted.
   user's own agent copying content, can still put that text in a channel.
 - **Writes are always one approval at a time**, with no "always allow" for Slack
   tools, and the card must show every argument in full. A write whose arguments
-  do not fit is refused.
+  do not fit, or that contain something redaction would change, is refused.
+- **A write interrupted by a dropped connection is not retried.** Its outcome is
+  unknown (it may have been applied), so the bot says so and asks the user to
+  check Slack before trying again. A read in the same situation is retried once.
 - **Slack search runs are not resumable.** A run that used Slack's Real-time
-  Search keeps no session (a term of that API), so its follow-up questions lose
-  context; see the section above for the residual transcript file.
-- **A single Slack workspace.** The Slack account feature connects users of the
-  workspace the app is installed in; the `state` binding rejects a token from
-  another team or org.
+  Search keeps no session (a term of that API): the next message in the thread is
+  answered from the thread fetched from Slack, so the *conversation* is still
+  there but the model's own session is not; see the section above for the
+  residual transcript file.
+- **One workspace per bot, one org for Grid.** The Slack account feature connects
+  users of the workspace the app is installed in; on Enterprise Grid the `state`
+  binding accepts another workspace of the same organization (Slack treats
+  `team` as a hint) and an org-level grant, but never another organization or
+  another user.
 - **Single process.** Configuration changes need a restart, and there is no
   admin UI beyond the Home tab and `!stats all`.
 

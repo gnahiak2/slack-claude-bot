@@ -26,6 +26,7 @@ import {
   HOME_SLACK_CONNECT_ACTION_ID,
   HOME_SLACK_DISCONNECT_ACTION_ID,
   slackConnectMessage,
+  slackDisconnectMessage,
 } from "./slackConnect.js";
 import { contextChannelId } from "./slackPrompts.js";
 import {
@@ -319,11 +320,11 @@ export function registerHomeActions(deps: HomeActionsDeps): void {
   async function sendSlackConnectLink(userId: string): Promise<void> {
     const slack = deps.slack;
     if (!slack || !slack.enabled) return;
-    const url = await slack.createConnectUrl(userId).catch((err: unknown) => {
+    const link = await slack.createConnectUrl(userId).catch((err: unknown) => {
       log(`could not create a Slack connect link for user=${userId}: ${publicErrorText(err)}`);
-      return null;
+      return { ok: false as const, reason: "disabled" as const };
     });
-    const message = slackConnectMessage(url ?? "");
+    const message = slackConnectMessage(link);
     try {
       const opened = await client.conversations.open({ users: userId });
       const dm = opened.channel?.id;
@@ -351,8 +352,17 @@ export function registerHomeActions(deps: HomeActionsDeps): void {
       return null;
     });
     log(
-      `Slack disconnect from App Home for user=${userId} (revoked=${result?.revoked ?? false}, removed=${result?.removed ?? false})`,
+      `Slack disconnect from App Home for user=${userId} (state=${result?.state ?? "error"}, removed=${result?.removed ?? false}, revoked=${result?.revoked ?? false})`,
     );
+    // The action itself was acknowledged already, so the honest outcome goes in
+    // a DM: a user who pressed Disconnect must know whether Slack confirmed it.
+    if (result !== null && result.state !== "revoked" && result.state !== "none") {
+      await directMessage(client, userId, slackDisconnectMessage(result)).catch(
+        (err: unknown) => {
+          log(`could not DM the Slack disconnect outcome to user=${userId}: ${publicErrorText(err)}`);
+        },
+      );
+    }
     await runtime.publishHome(userId);
   });
 

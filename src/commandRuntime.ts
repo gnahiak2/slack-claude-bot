@@ -104,10 +104,13 @@ import type { ScheduleStore } from "./schedules.js";
 import { SlackAccessLookup } from "./slackApi.js";
 import {
   type SlackAccountState,
+  type SlackConnectLink,
   slackCommandReply,
   slackConnectMessage,
+  slackDisconnectMessage,
   slackStatusLine,
 } from "./slackConnect.js";
+import type { SlackDisconnectResult } from "./slackRevocations.js";
 import type { SlackTokenStatus } from "./slackUserTokens.js";
 import { listBundledSkills, listUserSkills, skillsListText } from "./skills.js";
 import {
@@ -181,9 +184,9 @@ export interface SlackAccountDeps {
   /** False when the operator did not configure the OAuth settings. */
   enabled: boolean;
   status(userId: string): Promise<SlackTokenStatus>;
-  /** Issue a single-use state and return the authorization URL, or null. */
-  createConnectUrl(userId: string): Promise<string | null>;
-  disconnect(userId: string): Promise<{ revoked: boolean; removed: boolean }>;
+  /** Issue a single-use state and return the authorization URL, or the reason. */
+  createConnectUrl(userId: string): Promise<SlackConnectLink>;
+  disconnect(userId: string): Promise<SlackDisconnectResult>;
 }
 
 export interface CommandContext {
@@ -1930,12 +1933,12 @@ export class CommandRuntime {
     }
 
     if (verb === "connect") {
-      const url = await slack.createConnectUrl(userId).catch((err: unknown) => {
+      const link = await slack.createConnectUrl(userId).catch((err: unknown) => {
         this.deps.log(`could not create a Slack connect link for user=${userId}: ${publicErrorText(err)}`);
-        return null;
+        return { ok: false as const, reason: "disabled" as const };
       });
-      const message = slackConnectMessage(url ?? "");
-      if (url === null) {
+      const message = slackConnectMessage(link);
+      if (!link.ok) {
         await this.replyEphemeral({ channel, threadTs, userId, ...message });
         return;
       }
@@ -1976,10 +1979,8 @@ export class CommandRuntime {
         userId,
         text:
           result === null
-            ? ":warning: I couldn't revoke your Slack connection. Try again, or disconnect from the Home tab."
-            : result.removed
-              ? ":white_check_mark: Your Slack connection was revoked and deleted."
-              : "You had no Slack connection stored.",
+            ? ":warning: I couldn't disconnect your Slack account. Try again, or disconnect from the Home tab."
+            : slackDisconnectMessage(result),
       });
       await this.publishHome(userId);
       return;

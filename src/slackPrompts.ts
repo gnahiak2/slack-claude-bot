@@ -107,6 +107,81 @@ export function contextChannelId(context: unknown): string | null {
 }
 
 /**
+ * The gate behind an `app_home_opened` with `tab: "messages"`.
+ *
+ * Slack sends that event every time the Messages tab is opened, including
+ * re-opens and every tab switch, and the context channel behind a suggested
+ * prompt costs `conversations.info` / `conversations.*` calls. So:
+ *
+ *  - one **cooldown** per user: a second open within it does no work at all;
+ *  - one **cached verification** per (user, channel) with a TTL, so a
+ *    re-opened tab reuses the answer instead of asking Slack again.
+ *
+ * A cached `null` is a real answer ("Slack says this is not a public channel
+ * the user is a member of") and is cached like any other.
+ */
+export const MESSAGES_TAB_COOLDOWN_MS = 30_000;
+export const CONTEXT_CHANNEL_TTL_MS = 5 * 60 * 1000;
+
+export interface ContextChannel {
+  id: string;
+  name: string;
+}
+
+export class MessagesTabGate {
+  private readonly lastRun = new Map<string, number>();
+  private readonly channels = new Map<string, { channel: ContextChannel | null; at: number }>();
+  private readonly cooldownMs: number;
+  private readonly ttlMs: number;
+  private readonly now: () => number;
+
+  constructor(
+    options: { cooldownMs?: number; ttlMs?: number; now?: () => number } = {},
+  ) {
+    this.cooldownMs = Math.max(0, options.cooldownMs ?? MESSAGES_TAB_COOLDOWN_MS);
+    this.ttlMs = Math.max(0, options.ttlMs ?? CONTEXT_CHANNEL_TTL_MS);
+    this.now = options.now ?? Date.now;
+  }
+
+  /** False when this user opened the tab too recently: skip the work. */
+  allow(userId: string): boolean {
+    const now = this.now();
+    const last = this.lastRun.get(userId);
+    if (last !== undefined && now - last < this.cooldownMs) return false;
+    this.lastRun.set(userId, now);
+    if (this.lastRun.size > 10_000) {
+      // Bound memory: forget users whose cooldown has long expired.
+      for (const [key, stamp] of this.lastRun) {
+        if (now - stamp >= this.cooldownMs) this.lastRun.delete(key);
+      }
+    }
+    return true;
+  }
+
+  /** A cached verification, or undefined when it must be asked again. */
+  lookup(userId: string, channelId: string): { channel: ContextChannel | null } | undefined {
+    const key = `${userId}:${channelId}`;
+    const entry = this.channels.get(key);
+    if (entry === undefined) return undefined;
+    if (this.now() - entry.at > this.ttlMs) {
+      this.channels.delete(key);
+      return undefined;
+    }
+    return { channel: entry.channel };
+  }
+
+  remember(userId: string, channelId: string, channel: ContextChannel | null): void {
+    if (this.channels.size > 5_000) {
+      const now = this.now();
+      for (const [key, entry] of this.channels) {
+        if (now - entry.at > this.ttlMs) this.channels.delete(key);
+      }
+    }
+    this.channels.set(`${userId}:${channelId}`, { channel, at: this.now() });
+  }
+}
+
+/**
  * Set this user's prompts. Any error (missing scope, the app not being an agent
  * app, static prompts configured, a plan without the feature) is swallowed: the
  * Messages tab must look normal either way.

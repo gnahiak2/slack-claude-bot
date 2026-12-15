@@ -17,7 +17,9 @@
  * Refresh is single-flight per user: a run that starts while a refresh is in
  * flight waits for it instead of spending the (rotating) refresh token twice.
  * Slack rotates refresh tokens, so a refresh that is not persisted loses the
- * account.
+ * account. Every record also carries a change *generation* that a reconnect or
+ * a disconnect bumps, so a refresh that lands after one of those can neither
+ * overwrite the newer connection nor resurrect a deleted one.
  */
 
 import { randomBytes } from "node:crypto";
@@ -145,6 +147,14 @@ function isBundle(value: unknown): value is SlackTokenBundle {
 export class SlackUserTokenStore {
   private readonly mutex = new Mutex();
   private readonly refreshing = new Map<string, Promise<EnsureFreshResult>>();
+  /**
+   * Per-user change counter. Every `set` (a new connection) and every successful
+   * `delete` (a disconnect) bumps it. A refresh that was already in flight when
+   * that happened must not write its result: it would either overwrite the newer
+   * connection with an older token bundle or resurrect a stored record the user
+   * just disconnected.
+   */
+  private readonly generations = new Map<string, number>();
   private users: Record<string, StoredSlackToken> = {};
   private readonly log: (message: string) => void;
   private readonly now: () => number;
@@ -166,6 +176,15 @@ export class SlackUserTokenStore {
     this.refresh = options.refresh;
     this.requestedScopes = options.requestedScopes ?? SLACK_USER_SCOPES;
     this.skewMs = Math.max(0, options.skewMs ?? REFRESH_SKEW_MS);
+  }
+
+  /** The current change counter for a user (tests use it to reason about races). */
+  generationOf(userId: string): number {
+    return this.generations.get(userId) ?? 0;
+  }
+
+  private bumpGeneration(userId: string): void {
+    this.generations.set(userId, this.generationOf(userId) + 1);
   }
 
   async init(): Promise<void> {
@@ -259,6 +278,9 @@ export class SlackUserTokenStore {
       updatedAt: nowIso,
     };
     await this.mutex.run(async () => {
+      // A new connection replaces any older token bundle, and invalidates a
+      // refresh (and a retry loop) that started before it.
+      this.bumpGeneration(userId);
       this.users = { ...this.users, [userId]: this.sealRecord(userId, bundle) };
       await this.persist();
     });
@@ -268,11 +290,34 @@ export class SlackUserTokenStore {
     if (!isSafeSlackId(userId)) return false;
     return this.mutex.run(async () => {
       if (this.users[userId] === undefined) return false;
+      // A refresh for the token that is being deleted must not write its result
+      // back, or it would resurrect a connection the user just disconnected.
+      this.bumpGeneration(userId);
       const next = { ...this.users };
       delete next[userId];
       this.users = next;
       await this.persist();
       return true;
+    });
+  }
+
+  /**
+   * The user (if any) whose stored connection uses this exact access token.
+   *
+   * Used by the OAuth callback before it revokes a token whose identity does not
+   * match the state: revoking a token another user already has connected would
+   * silently break their working connection. Only the mismatch path calls this,
+   * so the cost of decrypting every record is paid on a rare event.
+   */
+  async findByAccessToken(accessToken: string): Promise<string | null> {
+    if (typeof accessToken !== "string" || accessToken.length === 0) return null;
+    return this.mutex.run(async () => {
+      for (const [userId, record] of Object.entries(this.users)) {
+        const opened = this.openBundle(userId, record, []);
+        if (opened === null) continue;
+        if (opened.bundle.accessToken === accessToken) return userId;
+      }
+      return null;
     });
   }
 
@@ -311,18 +356,44 @@ export class SlackUserTokenStore {
     const concurrent = this.refreshing.get(userId);
     if (concurrent) return concurrent;
 
-    const pending = this.refreshNow(userId, bundle).finally(() => {
-      this.refreshing.delete(userId);
+    const pending = this.refreshNow(userId, bundle, this.generationOf(userId));
+    const tracked: Promise<EnsureFreshResult> = pending.finally(() => {
+      // Drop only this entry: a later refresh may already have replaced it.
+      if (this.refreshing.get(userId) === tracked) this.refreshing.delete(userId);
     });
-    this.refreshing.set(userId, pending);
-    return pending;
+    this.refreshing.set(userId, tracked);
+    return tracked;
   }
 
-  private refreshNow(userId: string, bundle: SlackTokenBundle): Promise<EnsureFreshResult> {
+  /**
+   * The stored bundle after a refresh was superseded by a newer connection or
+   * disconnect. Returns the newer claim when it is usable, and never the token
+   * the abandoned refresh was working with.
+   */
+  private async currentClaim(userId: string): Promise<EnsureFreshResult> {
+    const current = await this.mutex.run(async () => {
+      const record = this.users[userId];
+      if (record === undefined) return null;
+      const opened = this.openBundle(userId, record, []);
+      if (opened === null) return null;
+      if (opened.resealed !== undefined) await this.persistSealed(userId, opened.resealed);
+      return opened.bundle;
+    });
+    if (current === null) return { ok: false, reason: "disconnected" };
+    if (this.isExpiring(current)) return { ok: false, reason: "refresh-failed" };
+    return { ok: true, bundle: current };
+  }
+
+  private refreshNow(
+    userId: string,
+    bundle: SlackTokenBundle,
+    generation: number,
+  ): Promise<EnsureFreshResult> {
     const refreshToken = bundle.refreshToken;
     if (refreshToken === null || this.refresh === undefined) {
       return Promise.resolve({ ok: false, reason: "expired" });
     }
+    const superseded = (): boolean => this.generationOf(userId) !== generation;
 
     return this.refresh(refreshToken)
       .then(async (outcome): Promise<EnsureFreshResult> => {
@@ -333,7 +404,10 @@ export class SlackUserTokenStore {
             outcome.error === "invalid_auth" ||
             outcome.error === "account_inactive"
           ) {
-            // Slack says this grant is gone: forget it, ask the user to connect.
+            // Slack says this grant is gone: forget it, ask the user to connect
+            // — unless the user reconnected or disconnected in the meantime, in
+            // which case this answer is about a token nothing uses any more.
+            if (superseded()) return this.currentClaim(userId);
             await this.delete(userId).catch(() => false);
             this.log(`slack tokens: refresh rejected for user=${userId} (${outcome.error})`);
             return { ok: false, reason: "disconnected" };
@@ -344,6 +418,7 @@ export class SlackUserTokenStore {
 
         // A refresh must not silently move the account to another user.
         if (outcome.token.userId !== userId) {
+          if (superseded()) return this.currentClaim(userId);
           await this.delete(userId).catch(() => false);
           this.log(`slack tokens: refresh returned a token for a different user; dropped`);
           return { ok: false, reason: "disconnected" };
@@ -363,12 +438,22 @@ export class SlackUserTokenStore {
             outcome.token.scopes.length > 0 ? [...outcome.token.scopes] : bundle.scopes,
           updatedAt: nowIso,
         };
-        await this.mutex.run(async () => {
-          // The user may have disconnected while the refresh was in flight.
-          if (this.users[userId] === undefined) return;
+        const written = await this.mutex.run(async (): Promise<boolean> => {
+          // The user may have disconnected, or reconnected with a newer grant,
+          // while the refresh was in flight. Writing now would either resurrect
+          // the old record or overwrite the newer connection.
+          if (superseded()) return false;
+          if (this.users[userId] === undefined) return false;
           this.users = { ...this.users, [userId]: this.sealRecord(userId, next) };
           await this.persist();
+          return true;
         });
+        if (!written) {
+          this.log(
+            `slack tokens: refresh for user=${userId} was superseded by a newer connection; it was not stored`,
+          );
+          return this.currentClaim(userId);
+        }
         this.log(`slack tokens: refreshed user=${userId} expires=${next.expiresAt ?? "unknown"}`);
         return { ok: true, bundle: next };
       })

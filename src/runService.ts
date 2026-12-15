@@ -125,6 +125,15 @@ export const SHARED_PRIVACY_NOTE =
   "Privacy: this run is in a shared conversation. The requester's personal notes are " +
   "for context only; do not reveal, quote or summarise them unless the requester explicitly asks for them here.";
 
+/**
+ * Shown once, in place of a silently lost conversation: a run that used Slack
+ * search does not keep its session (Slack's Real-time Search terms), and the
+ * next message in the thread is rebuilt from Slack's thread history.
+ */
+export const SEARCH_SESSION_NOTE =
+  "_(I didn't keep this session: my answer used Slack search, and Slack's Real-time Search terms say " +
+  "that data must not be stored. Ask me anything about this thread and I'll read its history back from Slack.)_";
+
 export type QueryFn = (params: RunQueryParams) => Promise<RunQueryResult>;
 
 export interface RunPromptArgs {
@@ -765,10 +774,26 @@ export class RunService {
       ? args.forkFromSessionId ?? null
       : existing?.sessionId ?? null;
 
+    // A run that used Slack search does not keep its session (Slack's Real-time
+    // Search terms). The thread mark remembers that, so the next message here
+    // is not answered from nothing: its prompt carries the thread from Slack.
+    const threadMark = sessions.threadMark(channel, threadTs);
+    const searchDroppedAt =
+      threadMark?.searchDroppedAt !== undefined ? Date.parse(threadMark.searchDroppedAt) : NaN;
+    const recoverAfterSearch =
+      !args.forkSession &&
+      Number.isFinite(searchDroppedAt) &&
+      (existing === null || Date.parse(existing.updatedAt) < searchDroppedAt);
+    if (recoverAfterSearch) {
+      log(
+        `thread ${threadKey} rebuilding context from Slack after a search-dropped session`,
+      );
+    }
+
     let contextText = "";
     if (!args.forkSession) {
       const resumed = existing !== null;
-      const shouldFetch = resumed || triggerTs !== threadTs;
+      const shouldFetch = resumed || triggerTs !== threadTs || recoverAfterSearch;
       if (shouldFetch) {
         // On a resumed session, include messages others posted since the last
         // turn (the previous trigger ts, or the record's updatedAt for older
@@ -1187,15 +1212,20 @@ export class RunService {
       // Slack's Real-time Search terms say retrieved data must not be stored or
       // copied. The bot never persists a tool result, but the CLI writes its
       // own session transcript into the user's private config directory, which
-      // the bot deliberately cannot read or delete. The practical mitigation is
-      // to not keep or resume the session for a run that used search: the next
-      // message in that thread starts a fresh session instead of carrying the
-      // retrieved text forward.
+      // the bot deliberately cannot read or delete (and editing another uid's
+      // files is not something this bot does). So a run that used search does
+      // not keep its session — and the thread is marked, so the next message
+      // here is answered with the thread's history fetched from Slack instead of
+      // from nothing.
       const usedSearch = slackProxy?.usedSearch() === true;
+      const droppedForSearch = usedSearch;
       if (usedSearch) {
         await sessions.delete(key).catch(() => false);
+        await sessions
+          .markThread(channel, threadTs, { searchDropped: true })
+          .catch(() => undefined);
         log(
-          `thread ${threadKey} used Slack search user=${userId}: session not kept (Real-time Search terms)`,
+          `thread ${threadKey} used Slack search user=${userId}: session not kept; the next message re-reads the thread from Slack (Real-time Search terms)`,
         );
       }
 
@@ -1217,6 +1247,7 @@ export class RunService {
             ? "_stopped._"
             : "_that run stopped before I finished. ask again to pick it back up._",
         );
+        if (droppedForSearch) chunks.push(SEARCH_SESSION_NOTE);
         await this.recordUsage(userId, {
           outcome: "stopped",
           model: reportedModel,
@@ -1302,7 +1333,10 @@ export class RunService {
 
       await live.finish({
         state: "ok",
-        chunks: replyChunks(result.text, footer),
+        chunks: [
+          ...replyChunks(result.text, footer),
+          ...(droppedForSearch ? [SEARCH_SESSION_NOTE] : []),
+        ],
         model: reportedModel,
         tail: footer.length > 0 ? `\n\n${footer}` : "",
       });

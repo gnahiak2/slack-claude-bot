@@ -19,8 +19,10 @@ import { buildModelPolicy } from "../src/models.ts";
 import { PrefsStore } from "../src/prefs.ts";
 import {
   RunService,
+  SEARCH_SESSION_NOTE,
   SHARED_PRIVACY_NOTE,
   type QueryFn,
+  type RunServiceDeps,
 } from "../src/runService.ts";
 import {
   ScheduleStore,
@@ -174,6 +176,7 @@ async function makeService(
     interactiveTimeoutMs?: number;
     replies?: unknown[];
     missingScopes?: boolean;
+    slackMcp?: RunServiceDeps["slackMcp"];
   } = {},
 ) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "scb-run-"));
@@ -235,6 +238,7 @@ async function makeService(
     ...(options.interactiveTimeoutMs !== undefined
       ? { interactiveTimeoutMs: options.interactiveTimeoutMs }
       : {}),
+    ...(options.slackMcp ? { slackMcp: options.slackMcp } : {}),
   });
 
   return {
@@ -609,4 +613,138 @@ test("SerialQueue: work for one thread is serialized", async () => {
   release();
   await Promise.all([first, second]);
   assert.deepEqual(order, ["first-start", "first-end", "second"]);
+});
+
+// ---------------------------------------------------------------------------
+// A Slack search run: the session goes, the conversation does not
+// ---------------------------------------------------------------------------
+
+function fakeProxy(used: boolean): NonNullable<RunServiceDeps["slackMcp"]> {
+  return async () =>
+    ({
+      server: { type: "sdk", name: "slackuser", instance: {} },
+      toolNames: [],
+      usedSearch: () => used,
+      close: async () => undefined,
+    }) as never;
+}
+
+test("RunService: a search run drops the session but keeps the thread, and says so once", async () => {
+  const seen: RunQueryParams[] = [];
+  const query: QueryFn = async (params) => {
+    seen.push(params);
+    return {
+      ok: true,
+      aborted: false,
+      text: "found it",
+      sessionId: `sess-${seen.length}`,
+      totalCostUsd: null,
+      model: "claude-opus-5-5",
+      usage: usageSample(),
+      errorKind: "none",
+    };
+  };
+  const h = await makeService(query, {
+    slackMcp: fakeProxy(true),
+    // What Slack returns for the thread: the earlier turn, as a user sees it.
+    replies: [
+      { ts: "1.0", user: "U1", text: "hello from the thread" },
+      { ts: "1.1", user: "UBOT", text: "found it" },
+    ],
+  });
+  try {
+    // A thread in a channel, so participation and the thread mark apply.
+    await h.service.runPrompt(
+      promptArgs({ channel: "C1", channelType: "channel", isDm: false, threadTs: "1.0", triggerTs: "1.0" }),
+    );
+    assert.equal(h.sessions.get(sessionKey("C1", "1.0", "U1")), null, "the session is not kept");
+    // The thread is remembered, so `thread` participation still answers here.
+    assert.equal(h.sessions.hasThread("C1", "1.0"), true);
+    assert.equal(typeof h.sessions.threadMark("C1", "1.0")?.searchDroppedAt, "string");
+
+    // The user is told once, in the reply, rather than the conversation just
+    // disappearing.
+    const answer = h.calls
+      .filter((call) => call.method === "chat.postMessage" && call.args.channel === "C1")
+      .at(-1);
+    assert.ok(answer);
+    assert.match(String(answer.args.text), /Slack search/);
+    assert.match(String(answer.args.text), /read its history back from Slack/);
+
+    // The next message in the thread is answered with the thread fetched from
+    // Slack, so the earlier turn is still visible to the model.
+    await h.service.runPrompt(
+      promptArgs({
+        channel: "C1",
+        channelType: "channel",
+        isDm: false,
+        threadTs: "1.0",
+        triggerTs: "2.0",
+        text: "and then?",
+      }),
+    );
+    assert.ok(
+      h.calls.some((call) => call.method === "conversations.replies"),
+      "the thread was re-read from Slack",
+    );
+    assert.match(
+      seen[1]!.prompt,
+      /hello from the thread/,
+      "the earlier message is in the prompt",
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("RunService: a run without search keeps its session (the drop is search-specific)", async () => {
+  const query: QueryFn = async () => ({
+    ok: true,
+    aborted: false,
+    text: "no search here",
+    sessionId: "sess-keep",
+    totalCostUsd: null,
+    model: "claude-opus-5-5",
+    usage: usageSample(),
+    errorKind: "none",
+  });
+  const h = await makeService(query, { slackMcp: fakeProxy(false) });
+  try {
+    await h.service.runPrompt(promptArgs());
+    assert.equal(h.sessions.get(sessionKey("D1", "1.0", "U1"))?.sessionId, "sess-keep");
+    const answer = h.calls.find(
+      (call) => call.method === "chat.postMessage" && call.args.channel === "D1",
+    );
+    assert.equal(String(answer?.args.text).includes(SEARCH_SESSION_NOTE), false);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("SessionStore: a thread mark survives session deletion and pruning of stale entries", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "scb-sessions-"));
+  try {
+    const file = path.join(dir, "sessions.json");
+    const store = new SessionStore(file);
+    await store.init();
+    await store.set("C1:1.0:U1", "sess-1", "U1");
+    assert.equal(store.hasThread("C1", "1.0"), true);
+    await store.delete("C1:1.0:U1");
+    assert.equal(store.hasThread("C1", "1.0"), false);
+    await store.markThread("C1", "1.0", { searchDropped: true });
+    assert.equal(store.hasThread("C1", "1.0"), true);
+
+    const reloaded = new SessionStore(file);
+    await reloaded.init();
+    assert.equal(reloaded.hasThread("C1", "1.0"), true);
+    assert.equal(typeof reloaded.threadMark("C1", "1.0")?.searchDroppedAt, "string");
+
+    // Fresh marks survive a prune; an old one does not.
+    await reloaded.pruneUnused(SessionStore.MAX_UNUSED_MS, Date.now());
+    assert.equal(reloaded.hasThread("C1", "1.0"), true);
+    await reloaded.pruneUnused(1, Date.now() + 10);
+    assert.equal(reloaded.hasThread("C1", "1.0"), false);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

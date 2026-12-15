@@ -16,6 +16,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { WebClient } from "@slack/web-api";
 
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
 import {
   ALWAYS_ACTION_ID,
   APPROVE_ACTION_ID,
@@ -23,8 +25,13 @@ import {
   CANCEL_ACTION_ID,
 } from "../src/approvals.ts";
 import {
+  MAX_FORWARDED_DESCRIPTION_CHARS,
   SLACK_MCP_SERVER_NAME,
+  capDescription,
   createSlackMcpProxy,
+  sanitizeInputSchema,
+  unknownArgumentPath,
+  type SlackMcpClient,
   type SlackMcpProxy,
 } from "../src/slackMcpProxy.ts";
 import type { SlackTokenBundle } from "../src/slackUserTokens.ts";
@@ -56,8 +63,23 @@ interface FakeSlackCalls {
   update: Array<Record<string, unknown>>;
 }
 
-function fakeSlack(): { client: WebClient; calls: FakeSlackCalls } {
-  const calls: FakeSlackCalls = { postMessage: [], update: [] };
+interface FakeSlackLookups {
+  conversations: string[];
+  users: string[];
+  teams: number;
+}
+
+function fakeSlack(
+  options: { lookups?: Partial<FakeSlackLookups> } = {},
+): { client: WebClient; calls: FakeSlackCalls & FakeSlackLookups } {
+  const calls: FakeSlackCalls & FakeSlackLookups = {
+    postMessage: [],
+    update: [],
+    conversations: [],
+    users: [],
+    teams: 0,
+    ...options.lookups,
+  };
   let ts = 1_700_000_000;
   const client = {
     chat: {
@@ -71,6 +93,24 @@ function fakeSlack(): { client: WebClient; calls: FakeSlackCalls } {
         return { ok: true };
       },
     },
+    conversations: {
+      info: async ({ channel }: { channel: string }) => {
+        calls.conversations.push(channel);
+        return { ok: true, channel: { id: channel, name: "general", is_private: false } };
+      },
+    },
+    users: {
+      info: async ({ user }: { user: string }) => {
+        calls.users.push(user);
+        return { ok: true, user: { id: user, name: "alice", profile: { display_name: "alice" } } };
+      },
+    },
+    team: {
+      info: async () => {
+        calls.teams += 1;
+        return { ok: true, team: { id: "T1", name: "Example Workspace" } };
+      },
+    },
   };
   return { client: client as unknown as WebClient, calls };
 }
@@ -79,13 +119,20 @@ const TOOLS: FakeMcpTool[] = [
   {
     name: "slack_search_public",
     description: "Search public channels",
-    inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
-    run: async (args) => ({ text: `results for ${String(args.query)}` }),
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string" }, limit: { type: "number" } },
+      required: ["query"],
+    },
+    // A result that names a public channel: outside the DM the proxy checks the
+    // results it relays, so a result with no channel at all is withheld.
+    run: async (args) => ({ text: `CPUBLIC results for ${String(args.query)}` }),
   },
   {
     name: "slack_search_public_and_private",
     description: "Search everything",
-    run: async () => ({ text: "private results" }),
+    inputSchema: { type: "object", properties: { query: { type: "string" } } },
+    run: async (args) => ({ text: `DPRIVATE private results for ${String(args.query ?? "")}` }),
   },
   {
     name: "slack_read_channel",
@@ -99,7 +146,8 @@ const TOOLS: FakeMcpTool[] = [
   {
     name: "slack_read_user_profile",
     description: "Read a profile",
-    run: async () => ({ text: "profile" }),
+    inputSchema: { type: "object", properties: { user_id: { type: "string" } } },
+    run: async (args) => ({ text: `profile for ${String(args.user_id)}` }),
   },
   {
     name: "slack_send_message",
@@ -112,8 +160,14 @@ const TOOLS: FakeMcpTool[] = [
   },
   {
     name: "slack_secret_tool",
+    // A tool this build does not know. It still has a usable schema, so it is
+    // forwarded and treated as a write.
     description: "A tool this build does not know",
-    run: async () => ({ text: "secret" }),
+    inputSchema: {
+      type: "object",
+      properties: { channel_id: { type: "string" }, text: { type: "string" } },
+    },
+    run: async (args) => ({ text: `secret ${String(args.text ?? "")}` }),
   },
 ];
 
@@ -135,13 +189,17 @@ async function start(
     tokens?: SlackTokenBundle | null;
     approvalTimeoutMs?: number;
     signal?: AbortSignal;
+    tools?: FakeMcpTool[];
+    /** A fake remote client, for transport-level failures. */
+    createClient?: () => SlackMcpClient;
+    lookups?: Partial<FakeSlackLookups>;
   } = {},
 ): Promise<Harness> {
   const remote = await startFakeSlackMcp({
-    tools: TOOLS,
+    tools: options.tools ?? TOOLS,
     expectedToken: "fake-slack-user-token-A",
   });
-  const slack = fakeSlack();
+  const slack = fakeSlack(options.lookups ? { lookups: options.lookups } : {});
   const approvals = new ApprovalRegistry({
     timeoutMs: options.approvalTimeoutMs ?? 5_000,
   });
@@ -164,6 +222,7 @@ async function start(
     signal,
     facts: options.facts ?? (async () => "public"),
     url: remote.url,
+    ...(options.createClient ? { createClient: options.createClient } : {}),
   });
 
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
@@ -438,7 +497,7 @@ test("proxy: an unknown remote tool is treated as a write and still needs a card
   try {
     const pending = harness.client.callTool({
       name: "slack_secret_tool",
-      arguments: { anything: true },
+      arguments: { channel_id: "C1", text: "hello" },
     });
     await waitFor(() => harness.slack.calls.postMessage.length === 1, "the approval card");
     const id = approvalIdOf(harness.slack.calls.postMessage[0]!)!;
@@ -553,5 +612,457 @@ test("proxy: the remote token is sent as a bearer and never appears in tool outp
     assert.deepEqual(harness.remote.authorizations[0], "Bearer fake-slack-user-token-A");
   } finally {
     await harness.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Arguments: only what the tool's schema declares, at any depth
+// ---------------------------------------------------------------------------
+
+const CANVAS_TOOL: FakeMcpTool = {
+  name: "slack_update_canvas",
+  description: "Update a canvas",
+  inputSchema: {
+    type: "object",
+    properties: {
+      canvas_id: { type: "string" },
+      changes: {
+        type: "object",
+        properties: { title: { type: "string" } },
+        additionalProperties: false,
+      },
+    },
+  },
+  run: async () => ({ text: "canvas updated" }),
+};
+
+test("arguments: an argument the schema does not declare is rejected at any depth", async () => {
+  const harness = await start({ tools: [...TOOLS, CANVAS_TOOL] });
+  try {
+    const top = await harness.client.callTool({
+      name: "slack_update_canvas",
+      arguments: { canvas_id: "F1", changes: { title: "x" }, extra: true },
+    });
+    assert.equal((top as { isError?: boolean }).isError, true);
+    assert.match(textOf(top), /"extra" is not an argument/);
+    assert.equal(harness.slack.calls.postMessage.length, 0, "no card for a rejected call");
+    assert.deepEqual(harness.remote.calls, []);
+
+    const nested = await harness.client.callTool({
+      name: "slack_update_canvas",
+      arguments: { canvas_id: "F1", changes: { title: "x", secret: "y" } },
+    });
+    assert.equal((nested as { isError?: boolean }).isError, true);
+    assert.match(textOf(nested), /"changes\.secret" is not an argument/);
+    assert.deepEqual(harness.remote.calls, []);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("arguments: a tool without a usable schema is dropped, and the others still work", async () => {
+  // The remote list is faked directly: the real MCP transport would refuse to
+  // carry an invalid schema, and the point here is what this bot does with one.
+  const listed = [
+    {
+      name: "slack_search_public",
+      description: "Search public channels",
+      inputSchema: { type: "object", properties: { query: { type: "string" } } },
+    },
+    { name: "slack_no_schema", description: "no schema" },
+    { name: "slack_bad_schema", inputSchema: { type: "object", properties: "nope" } },
+    { name: "slack_not_object", inputSchema: { type: "string" } },
+  ];
+  const calls: string[] = [];
+  const client: SlackMcpClient = {
+    listTools: async () => ({ tools: listed }),
+    callTool: async ({ name }) => {
+      calls.push(name);
+      return { content: [{ type: "text", text: "CSHARED still works" }] };
+    },
+    close: async () => undefined,
+  };
+  const harness = await start({ inRequesterDm: true, createClient: () => client });
+  try {
+    const tools = await harness.client.listTools();
+    assert.deepEqual(tools.tools.map((tool) => tool.name), ["slack_search_public"]);
+    const result = await harness.client.callTool({
+      name: "slack_search_public",
+      arguments: { query: "still works" },
+    });
+    assert.equal((result as { isError?: boolean }).isError, undefined);
+    assert.deepEqual(calls, ["slack_search_public"]);
+    // A dropped tool is simply not offered.
+    const dropped = await harness.client.callTool({ name: "slack_bad_schema", arguments: {} });
+    assert.match(textOf(dropped), /does not offer a tool/);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("arguments: the schema helpers refuse what they should, and descriptions are capped", () => {
+  assert.equal(sanitizeInputSchema(undefined), null);
+  assert.equal(sanitizeInputSchema({}), null);
+  assert.equal(sanitizeInputSchema({ type: "array" }), null);
+  assert.equal(sanitizeInputSchema({ type: "object", properties: { a: 1 } }), null);
+  assert.deepEqual(sanitizeInputSchema({ type: "object", properties: {} }), {
+    type: "object",
+    properties: {},
+  });
+
+  const schema = {
+    type: "object",
+    properties: { a: { type: "string" }, nested: { type: "object", properties: { b: { type: "string" } } } },
+  };
+  assert.equal(unknownArgumentPath(schema, {}), null);
+  assert.equal(unknownArgumentPath(schema, { a: "x", nested: { b: "y" } }), null);
+  assert.equal(unknownArgumentPath(schema, { nope: 1 }), "nope");
+  assert.equal(unknownArgumentPath(schema, { nested: { b: "y", c: 1 } }), "nested.c");
+  assert.equal(unknownArgumentPath(schema, []), "(arguments)");
+  // additionalProperties opens the schema for that level only.
+  assert.equal(
+    unknownArgumentPath(
+      { type: "object", properties: {}, additionalProperties: true },
+      { anything: 1 },
+    ),
+    null,
+  );
+
+  const long = "d".repeat(MAX_FORWARDED_DESCRIPTION_CHARS + 50);
+  assert.equal(capDescription(long).length, MAX_FORWARDED_DESCRIPTION_CHARS);
+  assert.equal(capDescription("short"), "short");
+});
+
+// ---------------------------------------------------------------------------
+// Retries: reads once on a connection error, writes never
+// ---------------------------------------------------------------------------
+
+const WRITE_TOOL: FakeMcpTool = {
+  name: "slack_send_message",
+  description: "Send a message",
+  inputSchema: {
+    type: "object",
+    properties: { channel_id: { type: "string" }, text: { type: "string" } },
+  },
+  run: async () => ({ text: "sent" }),
+};
+
+function transportFailureClient(args: {
+  name: string;
+  /** How many calls fail with a dropped session before success. */
+  failures: number;
+  error: () => unknown;
+  resultText: string;
+}): { client: SlackMcpClient; calls: number[][]; connects: () => number } {
+  const calls: number[][] = [];
+  let failures = args.failures;
+  let connects = 0;
+  const client: SlackMcpClient & { connect: () => Promise<void> } = {
+    connect: async () => {
+      connects += 1;
+    },
+    listTools: async () => ({
+      tools: [
+        {
+          name: args.name,
+          description: "fake",
+          inputSchema: {
+            type: "object",
+            properties: { query: { type: "string" }, channel_id: { type: "string" }, text: { type: "string" } },
+          },
+        },
+      ],
+    }),
+    callTool: async () => {
+      calls.push([]);
+      if (failures > 0) {
+        failures -= 1;
+        throw args.error();
+      }
+      return { content: [{ type: "text", text: args.resultText }] };
+    },
+    close: async () => undefined,
+  };
+  return { client, calls, connects: () => connects };
+}
+
+test("retry: a read is retried once after a dropped session", async () => {
+  const fake = transportFailureClient({
+    name: "slack_search_public",
+    failures: 1,
+    error: () => new StreamableHTTPError(404, "Session not found"),
+    resultText: "CPUBLIC recovered",
+  });
+  const harness = await start({ inRequesterDm: true, createClient: () => fake.client });
+  try {
+    const result = await harness.client.callTool({
+      name: "slack_search_public",
+      arguments: { query: "deploy" },
+    });
+    assert.equal((result as { isError?: boolean }).isError, undefined);
+    assert.match(textOf(result), /recovered/);
+    assert.equal(fake.calls.length, 2, "one retry, not more");
+    // One connect at startup, one reconnect for the retry.
+    assert.equal(fake.connects(), 2);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("retry: a read's tool-level error is not retried", async () => {
+  let calls = 0;
+  const client: SlackMcpClient = {
+    listTools: async () => ({
+      tools: [
+        {
+          name: "slack_search_public",
+          inputSchema: { type: "object", properties: { query: { type: "string" } } },
+        },
+      ],
+    }),
+    callTool: async () => {
+      calls += 1;
+      throw new Error("invalid_arguments: query is required");
+    },
+    close: async () => undefined,
+  };
+  const harness = await start({ inRequesterDm: true, createClient: () => client });
+  try {
+    const result = await harness.client.callTool({
+      name: "slack_search_public",
+      arguments: { query: "x" },
+    });
+    assert.equal((result as { isError?: boolean }).isError, true);
+    assert.equal(calls, 1);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("retry: a write is never retried, and says the outcome is unknown", async () => {
+  const fake = transportFailureClient({
+    name: "slack_send_message",
+    failures: 1,
+    error: () => new StreamableHTTPError(404, "Session not found"),
+    resultText: "sent twice",
+  });
+  const harness = await start({ createClient: () => fake.client });
+  try {
+    const pending = harness.client.callTool({
+      name: "slack_send_message",
+      arguments: { channel_id: "C1", text: "post this once" },
+    });
+    await waitFor(() => harness.slack.calls.postMessage.length === 1, "the approval card");
+    const id = approvalIdOf(harness.slack.calls.postMessage[0]!)!;
+    harness.approvals.decide(id, "U1", "approve");
+    const result = await pending;
+
+    // Exactly one attempt: a retry could post the message twice.
+    assert.equal(fake.calls.length, 1);
+    assert.equal((result as { isError?: boolean }).isError, true);
+    const text = textOf(result);
+    assert.match(text, /UNKNOWN/);
+    assert.match(text, /Check Slack first/);
+    // The user is told as well, in the thread, not only the model.
+    assert.equal(harness.slack.calls.postMessage.length, 2);
+    assert.match(String(harness.slack.calls.postMessage[1]!.text), /couldn't confirm/i);
+  } finally {
+    await harness.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// The approval card: names, workspace, readable text, exact arguments
+// ---------------------------------------------------------------------------
+
+test("card: ids are shown with names, the workspace, the text and the full arguments", async () => {
+  const harness = await start();
+  try {
+    const pending = harness.client.callTool({
+      name: "slack_send_message",
+      arguments: {
+        channel_id: "C1",
+        text: "first line\nsecond line\n- a bullet",
+      },
+    });
+    await waitFor(() => harness.slack.calls.postMessage.length === 1, "the approval card");
+    const card = harness.slack.calls.postMessage[0]!;
+    assert.deepEqual(validateBlocks(card.blocks), []);
+
+    const plain = (card.blocks as Array<{ text?: { text?: string } }>)
+      .map((block) => block.text?.text ?? "")
+      .join("\n");
+    const rendered = JSON.stringify(card.blocks);
+
+    // The workspace and the channel name next to its id.
+    assert.match(plain, /Workspace: Example Workspace \(T1\)/);
+    assert.match(plain, /Channel: #general \(C1\)/);
+    // The message text keeps its real line breaks…
+    assert.match(plain, /first line\nsecond line\n- a bullet/);
+    // …and the full arguments are there as well.
+    assert.match(plain, /Full arguments:/);
+    assert.match(plain, /"channel_id": "C1"/);
+
+    const id = approvalIdOf(card)!;
+    harness.approvals.decide(id, "U1", "cancel");
+    await pending;
+  } finally {
+    await harness.close();
+  }
+});
+
+test("card: a mention in the text is resolved to a user name beside the id", async () => {
+  const harness = await start();
+  try {
+    const pending = harness.client.callTool({
+      name: "slack_send_message",
+      arguments: { channel_id: "C1", text: "hi <@U2>" },
+    });
+    await waitFor(() => harness.slack.calls.postMessage.length === 1, "the approval card");
+    const plain = (harness.slack.calls.postMessage[0]!.blocks as Array<{
+      text?: { text?: string };
+    }>)
+      .map((block) => block.text?.text ?? "")
+      .join("\n");
+    assert.match(plain, /User: @alice \(U2\)/);
+    const id = approvalIdOf(harness.slack.calls.postMessage[0]!)!;
+    harness.approvals.decide(id, "U1", "cancel");
+    await pending;
+  } finally {
+    await harness.close();
+  }
+});
+
+test("card: arguments that redaction would change are refused, not silently altered", async () => {
+  const harness = await start();
+  try {
+    const result = await harness.client.callTool({
+      name: "slack_send_message",
+      arguments: { channel_id: "C1", text: "my token is xoxp-1234-should-not-be-shown" },
+    });
+    assert.equal((result as { isError?: boolean }).isError, true);
+    assert.match(textOf(result), /looks like a credential/);
+    // Nothing was shown, nothing was approved, nothing was sent.
+    assert.equal(harness.slack.calls.postMessage.length, 0);
+    assert.deepEqual(harness.remote.calls, []);
+  } finally {
+    await harness.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Search results outside the DM
+// ---------------------------------------------------------------------------
+
+test("results: a search result whose channel cannot be verified is withheld outside the DM", async () => {
+  const tools: FakeMcpTool[] = [
+    {
+      name: "slack_search_public",
+      description: "Search public channels",
+      inputSchema: { type: "object", properties: { query: { type: "string" } } },
+      // No channel id anywhere: the proxy cannot tell whether this came from a
+      // public channel, so it must not relay it into a channel.
+      run: async () => ({ text: "someone said something private-sounding" }),
+    },
+  ];
+  const harness = await start({ tools, inRequesterDm: false });
+  try {
+    const result = await harness.client.callTool({
+      name: "slack_search_public",
+      arguments: { query: "anything" },
+    });
+    const text = textOf(result);
+    assert.equal(text.includes("private-sounding"), false);
+    assert.match(text, /couldn't verify that these search results/);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("results: a non-public result is dropped, a public one is kept, outside the DM", async () => {
+  const tools: FakeMcpTool[] = [
+    {
+      name: "slack_search_public",
+      description: "Search public channels",
+      inputSchema: { type: "object", properties: { query: { type: "string" } } },
+      run: async () => ({
+        text: JSON.stringify({
+          ok: true,
+          results: {
+            messages: [
+              { channel_id: "C1", channel_type: "public_channel", content: "public message" },
+              { channel_id: "C1", channel_type: "private_channel", content: "private message" },
+              { channel_id: "D1", content: "dm message" },
+            ],
+          },
+        }),
+      }),
+    },
+  ];
+  const harness = await start({ tools, inRequesterDm: false });
+  try {
+    const result = await harness.client.callTool({
+      name: "slack_search_public",
+      arguments: { query: "anything" },
+    });
+    const text = textOf(result);
+    assert.match(text, /public message/);
+    assert.equal(text.includes("private message"), false);
+    assert.equal(text.includes("dm message"), false);
+    assert.match(text, /2 result\(s\) from non-public conversations were left out/);
+    // The DM is unchanged: the same tool may show everything there.
+    const dm = await start({ tools, inRequesterDm: true });
+    try {
+      const inside = await dm.client.callTool({
+        name: "slack_search_public",
+        arguments: { query: "anything" },
+      });
+      assert.match(textOf(inside), /private message/);
+    } finally {
+      await dm.close();
+    }
+  } finally {
+    await harness.close();
+  }
+});
+
+test("search flag: emoji search does not count as Slack search, user search does", async () => {
+  // Checked against Slack's docs: the Real-time Search API covers messages,
+  // files, channels and users through assistant.search.context. Emoji search is
+  // `emoji:read` / emoji.list, which returns no retrieved conversation data, so
+  // a run that only listed emoji keeps its session.
+  const tools: FakeMcpTool[] = [
+    {
+      name: "slack_search_emojis",
+      description: "List custom emoji",
+      inputSchema: { type: "object", properties: { query: { type: "string" } } },
+      run: async () => ({ text: "party-parrot, shipit" }),
+    },
+    {
+      name: "slack_search_users",
+      description: "Search users",
+      inputSchema: { type: "object", properties: { query: { type: "string" } } },
+      run: async () => ({ text: "U1 alice" }),
+    },
+  ];
+
+  const emoji = await start({ tools });
+  try {
+    const result = await emoji.client.callTool({
+      name: "slack_search_emojis",
+      arguments: { query: "party" },
+    });
+    assert.equal((result as { isError?: boolean }).isError, undefined);
+    assert.equal(emoji.proxy.usedSearch(), false);
+  } finally {
+    await emoji.close();
+  }
+
+  const users = await start({ tools });
+  try {
+    await users.client.callTool({ name: "slack_search_users", arguments: { query: "alice" } });
+    assert.equal(users.proxy.usedSearch(), true);
+  } finally {
+    await users.close();
   }
 });

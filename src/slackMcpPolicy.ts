@@ -16,9 +16,14 @@
  *    through Slack. Private channels, DMs, group DMs, private search, files,
  *    canvases and lists are available only in that DM. Anything whose
  *    visibility cannot be established is a denial.
- *  - **Search modifiers and permalinks are treated as channel selectors.**
- *    `in:` / `with:` can point at a private conversation, and a message link
- *    names a channel; both are refused outside the DM.
+ *  - **Public search is allow-listed by tokenizer, not by pattern.** Only
+ *    `from:`, `before:`, `after:`, `on:`, `during:` and `has:` may appear as
+ *    modifiers outside the DM; anything else (`in:`, `with:`, `to:`, `is:`, an
+ *    invented one) is refused however it is quoted, bracketed, negated or
+ *    cased, and every separate filter argument is checked the same way.
+ *  - **Returned results are re-checked.** A search result whose channel type or
+ *    id shows it is not public is dropped, and one that cannot be determined is
+ *    dropped as well, so nothing private is relayed into a channel.
  *
  * A DM transcript can of course be copied into a channel by the user's own
  * agent (it has Bash and its own workspace). What this module prevents is the
@@ -63,9 +68,11 @@ export const SLACK_MCP_TOOLS: Readonly<Record<string, SlackMcpToolPolicy>> = Obj
   slack_read_canvas: READ("private-only"),
   slack_read_file: READ("private-only"),
   slack_read_list: READ("private-only"),
+  slack_read_list_comments: READ("private-only"),
   slack_read_user_profile: READ("private-only"),
   slack_list_channel_members: READ("channel"),
   slack_list_user_channels: READ("private-only"),
+  slack_list_todos: READ("private-only"),
   slack_get_reactions: READ("channel"),
   // Write.
   slack_send_message: WRITE,
@@ -83,13 +90,29 @@ export const SLACK_MCP_TOOLS: Readonly<Record<string, SlackMcpToolPolicy>> = Obj
   slack_create_conversation: WRITE,
 });
 
-/** Tools that run Slack's Real-time Search API (data that must not be stored). */
+/**
+ * Tools that run Slack's Real-time Search API (data that must not be stored).
+ *
+ * Checked against Slack's docs, not assumed:
+ *
+ *  - `slack_search_public`, `slack_search_public_and_private` and
+ *    `slack_search_channels` search messages/files/channels through
+ *    `assistant.search.context`, which the Real-time Search API page says must
+ *    not be stored or copied.
+ *  - `slack_search_users` is **also** the Real-time Search API: the RTS page
+ *    documents `content_types: ["users"]` on the same `assistant.search.context`
+ *    call (its "user and channel discovery" pattern) and lists
+ *    `search:read.users` in the RTS scope table.
+ *  - `slack_search_emojis` is **not**: it lists the workspace's custom emoji
+ *    through `emoji:read` (`emoji.list`), returns no messages, files, channels
+ *    or people, and is not part of the Real-time Search API. It therefore does
+ *    not force a session to be dropped (see `runService`).
+ */
 export const SLACK_SEARCH_TOOLS: ReadonlySet<string> = new Set([
   "slack_search_public",
   "slack_search_public_and_private",
   "slack_search_channels",
   "slack_search_users",
-  "slack_search_emojis",
 ]);
 
 /** The declared policy, or null when this build does not know the tool. */
@@ -128,15 +151,159 @@ const CONVERSATION_ID = /^[CDG][A-Z0-9]{1,31}$/;
 const USER_ID = /^[UW][A-Z0-9]{1,31}$/;
 /** A permalink to a message in a conversation. */
 const PERMALINK = /https?:\/\/[^\s/]+\/archives\/([A-Za-z0-9]+)\/p\d{6,20}/g;
-/** A channel selector inside a query string. */
-const QUERY_MODIFIER = /(^|\s)(in|with|channel|conversation):\s*\S/i;
+
+/**
+ * Search modifiers that only *narrow* a search inside the workspace's public
+ * data. `from` names an author, the rest are dates and "has" flags.
+ *
+ * Everything else (`in`, `with`, `to`, `is`, `channel`, `conversation`, any
+ * invention) can name a conversation or a membership and therefore select
+ * private data, so it is refused outside the requester's DM.
+ */
+export const SAFE_SEARCH_MODIFIERS: ReadonlySet<string> = new Set([
+  "from",
+  "before",
+  "after",
+  "on",
+  "during",
+  "has",
+]);
+
+/**
+ * The tokenizer behind that rule.
+ *
+ * A modifier is a word directly followed by a colon. Slack search accepts them
+ * quoted (`"in:#x"`), bracketed (`(in:#x)`, `[in:#x]`), negated (`-in:#x`,
+ * `NOT in:#x`) and in any case (`IN:#x`), so the pattern accepts any of those
+ * shapes: a word boundary that is a start-of-string, whitespace or one of the
+ * punctuation characters Slack treats as a token separator.
+ *
+ * A URL scheme (`https:`) is not a modifier: a colon followed by `//` is
+ * skipped. Nothing else is special-cased, so an unknown modifier shaped any
+ * other way still ends up in this list and is refused.
+ */
+const MODIFIER_TOKEN = /(^|[\s"'`(\[{}<*_~!+,;|\\-])([A-Za-z][A-Za-z0-9_]*)\s*:/g;
+
+/** Every search modifier found in a query, lowercased, in order. */
+export function searchModifiers(query: string): string[] {
+  const found: string[] = [];
+  if (typeof query !== "string" || query.length === 0) return found;
+  for (const match of query.matchAll(MODIFIER_TOKEN)) {
+    const word = match[2];
+    if (typeof word !== "string") continue;
+    const after = query.slice((match.index ?? 0) + match[0].length);
+    if (after.startsWith("//")) continue;
+    found.push(word.toLowerCase());
+  }
+  return found;
+}
+
+/**
+ * Arguments a public search may carry outside the DM. Everything a search can
+ * use to *select* conversations, users or private content is absent on purpose:
+ * `channel_types` and `content_types` are here only because their values are
+ * checked against a public-only list.
+ */
+const SAFE_SEARCH_ARGS: ReadonlySet<string> = new Set([
+  "query",
+  "after",
+  "before",
+  "on",
+  "during",
+  "has",
+  "from",
+  "sort",
+  "sort_dir",
+  "limit",
+  "cursor",
+  "page",
+  "per_page",
+  "include_context_messages",
+  "response_format",
+  "content_types",
+  "channel_types",
+]);
+const SAFE_CONTENT_TYPES: ReadonlySet<string> = new Set(["messages", "files"]);
+const SAFE_CHANNEL_TYPES: ReadonlySet<string> = new Set(["public_channel", "public"]);
+
+/** Argument keys are matched case-insensitively, exactly like the policy does. */
+function normalizedArgs(args: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args)) {
+    const normalized = key.trim().toLowerCase();
+    if (normalized.length === 0) continue;
+    if (!Object.prototype.hasOwnProperty.call(out, normalized)) out[normalized] = value;
+  }
+  return out;
+}
+
+/** One string, or every string inside a (shallow) array. */
+function stringValues(value: unknown): string[] | null {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) {
+    const out: string[] = [];
+    for (const entry of value) {
+      if (typeof entry !== "string") return null;
+      out.push(entry);
+    }
+    return out;
+  }
+  return null;
+}
+
+/**
+ * The public-search rule for one tool's arguments, outside the requester's DM.
+ * Returns the refusal reason, or null when the arguments only reach public data.
+ */
+export function checkPublicSearchArgs(args: Record<string, unknown>): string | null {
+  const normalized = normalizedArgs(args);
+  for (const [key, value] of Object.entries(normalized)) {
+    if (key === "query") {
+      if (typeof value !== "string") {
+        return "A Slack search without a text query cannot be checked for private filters, so I won't run it here.";
+      }
+      for (const modifier of searchModifiers(value)) {
+        if (SAFE_SEARCH_MODIFIERS.has(modifier)) continue;
+        return `A Slack search with the \`${modifier}:\` filter can reach private conversations, so it is only available in your DM with me. I only allow ${[...SAFE_SEARCH_MODIFIERS].map((name) => `${name}:`).join(", ")} here.`;
+      }
+      continue;
+    }
+    if (!SAFE_SEARCH_ARGS.has(key)) {
+      return `\`${key}\` is a Slack search filter this bot cannot verify selects only public content, so it is only available in your DM with me.`;
+    }
+    if (key === "content_types") {
+      const values = stringValues(value);
+      if (values === null || values.length === 0) {
+        return "The `content_types` filter could not be read, so I won't run this search here.";
+      }
+      for (const entry of values) {
+        if (!SAFE_CONTENT_TYPES.has(entry.trim().toLowerCase())) {
+          return "Outside your DM I only search public messages and files, so `content_types` may only be messages or files here.";
+        }
+      }
+      continue;
+    }
+    if (key === "channel_types") {
+      const values = stringValues(value);
+      if (values === null || values.length === 0) {
+        return "The `channel_types` filter could not be read, so I won't run this search here.";
+      }
+      for (const entry of values) {
+        if (!SAFE_CHANNEL_TYPES.has(entry.trim().toLowerCase())) {
+          return "Outside your DM I only search public channels, so `channel_types` may only be `public_channel` here.";
+        }
+      }
+    }
+  }
+  return null;
+}
 
 export interface ExtractedTargets {
   /** Ids that look like conversations (C/D/G). */
   conversationIds: string[];
   /** True when an argument names a channel in a way that cannot be verified. */
   unverifiable: boolean;
-  /** True when a query carries an `in:`/`with:` style selector. */
+  /** True when a query carries a modifier that is not on the safe list. */
   modifier: boolean;
 }
 
@@ -157,12 +324,13 @@ function collectStrings(value: unknown, out: string[], depth = 0): void {
 
 /** Pull the conversation ids, selectors and links out of one tool's arguments. */
 export function extractTargets(args: Record<string, unknown>): ExtractedTargets {
+  const normalized = normalizedArgs(args);
   const conversationIds = new Set<string>();
   let unverifiable = false;
   let modifier = false;
 
   for (const key of CHANNEL_ARG_KEYS) {
-    const value = args[key];
+    const value = normalized[key];
     if (value === undefined || value === null) continue;
     const values = Array.isArray(value) ? value : [value];
     for (const entry of values) {
@@ -195,7 +363,9 @@ export function extractTargets(args: Record<string, unknown>): ExtractedTargets 
       if (typeof id === "string" && CONVERSATION_ID.test(id)) conversationIds.add(id);
       else unverifiable = true;
     }
-    if (QUERY_MODIFIER.test(text)) modifier = true;
+    for (const name of searchModifiers(text)) {
+      if (!SAFE_SEARCH_MODIFIERS.has(name)) modifier = true;
+    }
   }
 
   return {
@@ -244,12 +414,9 @@ export async function checkReadAllowed(input: {
   }
 
   const targets = extractTargets(input.args);
-  if (targets.modifier && !input.inRequesterDm) {
-    return {
-      allowed: false,
-      reason:
-        "A search with a channel selector (in:/with:) can reach private conversations, so it is only available in your DM with me.",
-    };
+  if (!input.inRequesterDm && (targets.modifier || policy.scope === "public-safe")) {
+    const problem = checkPublicSearchArgs(input.args);
+    if (problem !== null) return { allowed: false, reason: problem };
   }
   if (policy.scope === "public-safe") return { allowed: true };
 
@@ -271,6 +438,10 @@ export async function checkReadAllowed(input: {
 
   for (const id of targets.conversationIds) {
     if (looksPrivate(id)) {
+      // Reading a DM or group DM by id is private content. In the requester's
+      // own DM with the bot that is exactly where private content belongs; in a
+      // channel it can never be shown.
+      if (input.inRequesterDm) continue;
       return { allowed: false, reason: DM_ONLY };
     }
     let kind: ChannelKindHint | null;
@@ -294,4 +465,203 @@ export async function checkReadAllowed(input: {
   }
 
   return { allowed: true };
+}
+
+// ---------------------------------------------------------------------------
+// Returned search results
+// ---------------------------------------------------------------------------
+
+export interface FilteredSearchResults {
+  /** The results that survived, in the same shape (JSON or text). */
+  text: string;
+  /** How many individual results were dropped. */
+  dropped: number;
+  kept: number;
+  /** True when nothing could be verified, so the caller must withhold everything. */
+  withheldAll: boolean;
+}
+
+const RESULT_ID_FIELDS = [
+  "channel_id",
+  "channelid",
+  "conversation_id",
+  "conversationid",
+  "channel",
+] as const;
+const RESULT_TYPE_FIELDS = ["channel_type", "channeltype", "conversation_type"] as const;
+const PRIVATE_TYPES: ReadonlySet<string> = new Set([
+  "private_channel",
+  "private",
+  "mpim",
+  "im",
+  "dm",
+  "group",
+  "group_dm",
+  "multiparty",
+]);
+const PUBLIC_TYPES: ReadonlySet<string> = new Set(["public_channel", "public"]);
+/** An id that appears inside free text (a permalink, a mention, an id field). */
+const ID_IN_TEXT = /(?<![A-Za-z0-9])([CDGUW][A-Z0-9]{1,31})(?![A-Za-z0-9])/g;
+
+type Verdict = "public" | "private" | "unknown";
+
+/**
+ * Filter the results of a search made outside the requester's DM so nothing
+ * from a private conversation is shown there.
+ *
+ * The rule, per result: a public channel type or a channel id Slack confirms is
+ * public is kept; a private type or a DM/group-DM id is dropped; anything that
+ * cannot be determined is dropped too. When nothing at all can be verified the
+ * whole result is withheld (`withheldAll`) rather than guessed at.
+ *
+ * Both shapes are handled: Slack's tools usually return JSON (per-result
+ * `channel_id` / `channel_type`), and a Markdown rendering is filtered line by
+ * line using the ids it contains.
+ */
+export async function filterPublicSearchResults(input: {
+  text: string;
+  facts: (channelId: string) => Promise<ChannelKindHint | null>;
+}): Promise<FilteredSearchResults> {
+  const cache = new Map<string, Verdict>();
+
+  const kindOfId = async (id: string): Promise<Verdict> => {
+    const cached = cache.get(id);
+    if (cached !== undefined) return cached;
+    let verdict: Verdict;
+    if (id.startsWith("D") || id.startsWith("G") || id.startsWith("U") || id.startsWith("W")) {
+      verdict = "private";
+    } else if (!id.startsWith("C")) {
+      verdict = "unknown";
+    } else {
+      try {
+        const kind = await input.facts(id);
+        verdict = kind === "public" ? "public" : "unknown";
+      } catch {
+        verdict = "unknown";
+      }
+    }
+    cache.set(id, verdict);
+    return verdict;
+  };
+
+  const verdictOfEntry = async (entry: Record<string, unknown>): Promise<Verdict> => {
+    for (const field of RESULT_TYPE_FIELDS) {
+      const value = entry[field];
+      if (typeof value !== "string") continue;
+      const normalized = value.trim().toLowerCase();
+      if (PUBLIC_TYPES.has(normalized)) return "public";
+      if (PRIVATE_TYPES.has(normalized)) return "private";
+      return "unknown";
+    }
+    for (const field of RESULT_ID_FIELDS) {
+      const value = entry[field];
+      const match =
+        typeof value === "string" ? /^([CDGUW][A-Z0-9]{1,31})$/.exec(value.trim()) : null;
+      if (match?.[1] !== undefined) return kindOfId(match[1]);
+    }
+    return "unknown";
+  };
+
+  const isEntry = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+
+  // 1. JSON: filter every array of result objects, keep everything else.
+  let parsed: unknown;
+  let isJson = false;
+  if (input.text.trim().startsWith("{") || input.text.trim().startsWith("[")) {
+    try {
+      parsed = JSON.parse(input.text);
+      isJson = true;
+    } catch {
+      isJson = false;
+    }
+  }
+
+  if (isJson) {
+    let dropped = 0;
+    let kept = 0;
+    const walk = async (value: unknown, depth: number): Promise<unknown> => {
+      if (depth > 12) return value;
+      if (Array.isArray(value)) {
+        const objects = value.filter(isEntry);
+        if (objects.length === 0) {
+          const out: unknown[] = [];
+          for (const entry of value) out.push(await walk(entry, depth + 1));
+          return out;
+        }
+        const out: unknown[] = [];
+        for (const entry of value) {
+          if (!isEntry(entry)) {
+            out.push(await walk(entry, depth + 1));
+            continue;
+          }
+          const verdict = await verdictOfEntry(entry);
+          if (verdict === "public") {
+            kept += 1;
+            out.push(await walk(entry, depth + 1));
+          } else {
+            dropped += 1;
+          }
+        }
+        return out;
+      }
+      if (isEntry(value)) {
+        const out: Record<string, unknown> = {};
+        for (const [key, entry] of Object.entries(value)) {
+          out[key] = await walk(entry, depth + 1);
+        }
+        return out;
+      }
+      return value;
+    };
+
+    const filtered = await walk(parsed, 0);
+    if (dropped + kept === 0) {
+      // Valid JSON but no results at all (an empty search): nothing to withhold.
+      return { text: input.text, dropped: 0, kept: 0, withheldAll: false };
+    }
+    return {
+      text: JSON.stringify(filtered),
+      dropped,
+      kept,
+      withheldAll: kept === 0,
+    };
+  }
+
+  // 2. Text/Markdown: keep only lines whose channel ids are all public.
+  const lines = input.text.split("\n");
+  const keptLines: string[] = [];
+  let dropped = 0;
+  let kept = 0;
+  for (const line of lines) {
+    if (line.trim().length === 0) {
+      keptLines.push(line);
+      continue;
+    }
+    const ids = [...line.matchAll(ID_IN_TEXT)].map((match) => match[1] as string);
+    if (ids.length === 0) {
+      dropped += 1;
+      continue;
+    }
+    let isPublic = true;
+    for (const id of ids) {
+      if ((await kindOfId(id)) !== "public") {
+        isPublic = false;
+        break;
+      }
+    }
+    if (isPublic) {
+      kept += 1;
+      keptLines.push(line);
+    } else {
+      dropped += 1;
+    }
+  }
+
+  return {
+    text: keptLines.join("\n").trim(),
+    dropped,
+    kept,
+    withheldAll: kept === 0 && dropped > 0,
+  };
 }

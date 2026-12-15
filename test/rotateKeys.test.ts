@@ -11,6 +11,7 @@ import { parseKeysFile } from "../src/keys.ts";
 import { MemoryStore, channelScope, personalScope } from "../src/memory.ts";
 import { rotateKeys } from "../src/rotateKeys.ts";
 import { ScheduleStore } from "../src/schedules.ts";
+import { PendingRevocationStore } from "../src/slackRevocations.ts";
 import { UserStore } from "../src/store.js";
 import { hexKey } from "./helpers.ts";
 
@@ -55,6 +56,26 @@ test("rotate-keys: re-seals users.json, memory.json and schedules.json and print
     authHeader: { name: "Authorization", value: "Bearer connector-secret" },
   });
 
+  // A grant still waiting to be revoked is rotated too (else it would be lost
+  // when the old key is removed).
+  const revocations = new PendingRevocationStore(
+    path.join(dir, "slack-pending-revocations.json"),
+    parseKeysFile(`k1:${hexKey(1)}\n`),
+  );
+  await revocations.init();
+  await revocations.add({
+    accessToken: "fake-slack-user-token-rotate",
+    refreshToken: null,
+    expiresAt: null,
+    scopes: ["search:read.public"],
+    userId: "U7",
+    teamId: "T1",
+    enterpriseId: null,
+    appId: "A1",
+    connectedAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  });
+
   await fs.writeFile(keysFile, `k1:${hexKey(1)}\nk2:${hexKey(2)}\n`, { mode: 0o600 });
   await fs.chmod(keysFile, 0o600);
 
@@ -73,6 +94,8 @@ test("rotate-keys: re-seals users.json, memory.json and schedules.json and print
   assert.match(joined, /schedules: 1 record\(s\): 1 re-encrypted/);
   assert.match(joined, /channels: 1 record\(s\): 1 re-encrypted/);
   assert.match(joined, /connectors: 2 record\(s\): 2 re-encrypted/);
+  assert.match(joined, /slack-pending-revocations: 1 record\(s\): 1 re-encrypted/);
+  assert.ok(!joined.includes("fake-slack-user-token-rotate"), "never logs a pending token");
   assert.ok(!joined.includes(token), "never logs the token");
   assert.ok(!joined.includes("remember the milk"), "never logs note text");
   assert.ok(!joined.includes("scheduled prompt secret"), "never logs prompt text");
@@ -108,6 +131,12 @@ test("rotate-keys: re-seals users.json, memory.json and schedules.json and print
     ["channel note text"],
   );
   assert.equal((await schedules2.get(schedule.id))?.prompt, "scheduled prompt secret");
+  const revocations2 = new PendingRevocationStore(
+    path.join(dir, "slack-pending-revocations.json"),
+    ring2,
+  );
+  await revocations2.init();
+  assert.equal((await revocations2.list())[0]?.accessToken, "fake-slack-user-token-rotate");
 });
 
 test("rotate-keys: an unreadable record is left alone and makes it exit non-zero", async () => {

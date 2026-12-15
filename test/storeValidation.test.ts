@@ -332,3 +332,64 @@ test("stores: a missing file still starts empty (fresh deployment)", async () =>
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("sessions.json: the new `threads` section loads, and an older build's file still does", async () => {
+  const dir = await tempDir();
+  try {
+    const file = path.join(dir, "sessions.json");
+    // A file written by this build: sessions plus the thread marks.
+    await fs.writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          "C1:1.0:U1": {
+            sessionId: "sess-1",
+            ownerUserId: "U1",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        },
+        threads: {
+          "C1:1.0": {
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            searchDroppedAt: "2026-01-01T00:00:00.000Z",
+            // An unknown extra field in a mark is ignored, not fatal.
+            future: true,
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const store = new SessionStore(file);
+    await store.init();
+    assert.equal(store.get("C1:1.0:U1")?.sessionId, "sess-1");
+    assert.equal(store.hasThread("C1", "1.0"), true);
+    assert.equal(
+      store.threadMark("C1", "1.0")?.searchDroppedAt,
+      "2026-01-01T00:00:00.000Z",
+    );
+
+    // A file written by an older build (no `threads` at all) loads unchanged:
+    // that is what a rollback sees.
+    await fs.writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          "C1:1.0:U1": {
+            sessionId: "sess-1",
+            ownerUserId: "U1",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const old = new SessionStore(file);
+    await old.init();
+    assert.equal(old.get("C1:1.0:U1")?.sessionId, "sess-1");
+    assert.equal(old.threadMark("C1", "1.0"), null);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

@@ -113,15 +113,27 @@ test("slack cards: missing scopes are named without being hidden", () => {
 });
 
 test("slack cards: the connect message carries a private https link", () => {
-  const message = slackConnectMessage(CONNECT_URL);
+  const message = slackConnectMessage({ ok: true, url: CONNECT_URL });
   assert.deepEqual(validateBlocks(message.blocks), []);
   const rendered = JSON.stringify(message.blocks);
   assert.match(rendered, /slack\.com\/oauth\/v2_user\/authorize/);
 
-  // A non-https URL is never rendered as a button.
-  const unsafe = slackConnectMessage("javascript:alert(1)");
+  // An unsafe URL is never rendered as a button.
+  const unsafe = slackConnectMessage({ ok: true, url: "javascript:alert(1)" });
   assert.deepEqual(validateBlocks(unsafe.blocks), []);
   assert.equal(JSON.stringify(unsafe.blocks).includes("javascript:"), false);
+});
+
+test("slack cards: an unknown workspace is explained, not called 'not configured'", () => {
+  const unknown = slackConnectMessage({ ok: false, reason: "workspace-unknown" });
+  assert.deepEqual(validateBlocks(unknown.blocks), []);
+  assert.match(JSON.stringify(unknown.blocks), /don't know which Slack workspace/);
+  assert.match(unknown.text, /don't know which Slack workspace/);
+  // The link button is absent either way.
+  assert.equal(JSON.stringify(unknown.blocks).includes("oauth/v2_user"), false);
+
+  const disabled = slackConnectMessage({ ok: false, reason: "disabled" });
+  assert.match(JSON.stringify(disabled.blocks), /not configured on this deployment/);
 });
 
 test("slack cards: command replies fit and mention the next step", () => {

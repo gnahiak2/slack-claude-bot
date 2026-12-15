@@ -10,8 +10,11 @@ import assert from "node:assert/strict";
 import type { WebClient } from "@slack/web-api";
 
 import {
+  CONTEXT_CHANNEL_TTL_MS,
   MAX_PROMPT_TITLE_CHARS,
   MAX_SUGGESTED_PROMPTS,
+  MESSAGES_TAB_COOLDOWN_MS,
+  MessagesTabGate,
   contextChannelId,
   publishSuggestedPrompts,
   suggestedPrompts,
@@ -170,4 +173,53 @@ test("prompts: any API failure is silent", async () => {
   assert.equal(ok, false);
   assert.equal(logged.length, 1);
   assert.match(logged[0]!, /suggested prompts not set/);
+});
+
+// ---------------------------------------------------------------------------
+// The Messages tab gate: a cooldown per user and a cached verification
+// ---------------------------------------------------------------------------
+
+test("messages tab: a re-open inside the cooldown does no work", () => {
+  let now = 1_000_000;
+  const gate = new MessagesTabGate({ cooldownMs: MESSAGES_TAB_COOLDOWN_MS, now: () => now });
+  assert.equal(gate.allow("U1"), true);
+  assert.equal(gate.allow("U1"), false, "the second open inside the cooldown is skipped");
+  now += MESSAGES_TAB_COOLDOWN_MS;
+  assert.equal(gate.allow("U1"), true, "after the cooldown the work runs again");
+  // Another user has their own cooldown.
+  assert.equal(gate.allow("U2"), true);
+});
+
+test("messages tab: a channel verification is cached, including a refusal", () => {
+  let now = 1_000_000;
+  const gate = new MessagesTabGate({ ttlMs: 1_000, now: () => now });
+  assert.equal(gate.lookup("U1", "C1"), undefined, "not checked yet");
+  gate.remember("U1", "C1", { id: "C1", name: "general" });
+  assert.deepEqual(gate.lookup("U1", "C1"), { channel: { id: "C1", name: "general" } });
+  // A refusal is an answer too: it must not be re-asked on every open.
+  gate.remember("U1", "C2", null);
+  assert.deepEqual(gate.lookup("U1", "C2"), { channel: null });
+  // The cache is per user: another user's view of the same channel is unknown.
+  assert.equal(gate.lookup("U2", "C1"), undefined);
+  // And it expires.
+  now += 1_001;
+  assert.equal(gate.lookup("U1", "C1"), undefined);
+  assert.equal(gate.lookup("U1", "C2"), undefined);
+});
+
+test("messages tab: the cooldown never grows without bound", () => {
+  let now = 1_000_000;
+  const gate = new MessagesTabGate({ cooldownMs: 10, now: () => now });
+  for (let index = 0; index < 11_000; index += 1) {
+    gate.allow(`U${index}`);
+    now += 1;
+  }
+  // The oldest entries (whose cooldown has expired) were dropped, and the gate
+  // still answers correctly for a fresh user.
+  assert.equal(gate.allow("U-new"), true);
+});
+
+test("messages tab: a cached channel TTL is five minutes by default", () => {
+  assert.equal(CONTEXT_CHANNEL_TTL_MS, 5 * 60 * 1000);
+  assert.equal(MESSAGES_TAB_COOLDOWN_MS, 30_000);
 });

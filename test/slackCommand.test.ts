@@ -138,8 +138,13 @@ function accountDeps(overrides: Partial<SlackAccountDeps> = {}): SlackAccountDep
   return {
     enabled: true,
     status: async () => status,
-    createConnectUrl: async () => CONNECT_URL,
-    disconnect: async () => ({ revoked: true, removed: true }),
+    createConnectUrl: async () => ({ ok: true, url: CONNECT_URL }),
+    disconnect: async () => ({
+      state: "revoked",
+      revoked: true,
+      removed: true,
+      existed: true,
+    }),
     ...overrides,
   };
 }
@@ -184,7 +189,10 @@ test("!slack connect: falls back to a DM when an ephemeral message is refused", 
 
 test("!slack connect: no URL means no link button, and nothing leaks", async () => {
   const { client, calls } = slackClient();
-  const service = runtime({ client, slack: accountDeps({ createConnectUrl: async () => null }) });
+  const service = runtime({
+    client,
+    slack: accountDeps({ createConnectUrl: async () => ({ ok: false, reason: "disabled" }) }),
+  });
   await service.runBangCommand({ kind: "slack", argument: "connect" }, context());
   assert.equal(calls.ephemeral.length, 1);
   assert.equal(JSON.stringify(calls.ephemeral[0]!.blocks).includes("oauth/v2_user"), false);
@@ -198,14 +206,32 @@ test("!slack disconnect: revokes, replies and republishes Home", async () => {
     slack: accountDeps({
       disconnect: async () => {
         disconnected += 1;
-        return { revoked: true, removed: true };
+        return { state: "revoked", revoked: true, removed: true, existed: true };
       },
     }),
   });
   await service.runBangCommand({ kind: "slack", argument: "disconnect" }, context());
   assert.equal(disconnected, 1);
-  assert.match(String(calls.ephemeral[0]!.text), /revoked and deleted/);
+  assert.match(String(calls.ephemeral[0]!.text), /revoked in Slack and deleted here/);
   assert.equal(calls.published, 1);
+});
+
+test("!slack disconnect: an unconfirmed revocation is reported honestly, with how to remove access", async () => {
+  const { client, calls } = slackClient();
+  const service = runtime({
+    client,
+    slack: accountDeps({
+      disconnect: async () => ({ state: "pending", revoked: false, removed: true, existed: true }),
+    }),
+  });
+  await service.runBangCommand({ kind: "slack", argument: "disconnect" }, context());
+  const text = String(calls.ephemeral[0]!.text);
+  // It must not claim a revocation Slack never confirmed…
+  assert.equal(/revoked and deleted/.test(text), false, text);
+  assert.match(text, /did not confirm/);
+  // …and it must say how to remove the app's access, and that retries continue.
+  assert.match(text, /Manage apps/);
+  assert.match(text, /keep retrying/);
 });
 
 test("!slack status (and bare !slack) show the status", async () => {

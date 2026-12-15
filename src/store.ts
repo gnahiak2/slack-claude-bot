@@ -57,6 +57,20 @@ export interface SessionRecord {
   lastTs?: string;
 }
 
+/**
+ * A thread the bot has taken part in, kept independently of any stored session.
+ *
+ * `thread` participation ("reply when someone answers in a thread where I have
+ * answered before") and the "re-read the thread from Slack after a session was
+ * dropped" rule both need this: a run that used Slack search deletes its
+ * session, and without this mark the thread would look new.
+ */
+export interface ThreadMark {
+  updatedAt: string;
+  /** When the session for this thread was dropped because Slack search was used. */
+  searchDroppedAt?: string;
+}
+
 interface UsersFile {
   version: 1;
   users: Record<string, UserRecord>;
@@ -65,6 +79,8 @@ interface UsersFile {
 interface SessionsFile {
   version: 1;
   sessions: Record<string, SessionRecord>;
+  /** Optional so a file written by an older build loads unchanged. */
+  threads?: Record<string, ThreadMark>;
 }
 
 export interface UserStoreOptions {
@@ -560,6 +576,7 @@ export function sessionKey(channel: string, threadTs: string, userId: string): s
 export class SessionStore {
   private readonly mutex = new Mutex();
   private sessions: Record<string, SessionRecord> = {};
+  private threads: Record<string, ThreadMark> = {};
 
   constructor(private readonly filePath: string) {}
 
@@ -567,9 +584,25 @@ export class SessionStore {
     const data = loadStoreData<SessionsFile>(
       this.filePath,
       await readJsonFile<SessionsFile>(this.filePath),
-      { required: ["sessions"] },
+      { required: ["sessions"], objects: ["threads"] },
     );
     this.sessions = data.sessions ?? {};
+    const threads: Record<string, ThreadMark> = {};
+    for (const [key, raw] of Object.entries(data.threads ?? {})) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const record = raw as unknown as Record<string, unknown>;
+      if (typeof record.updatedAt !== "string" || !Number.isFinite(Date.parse(record.updatedAt))) {
+        continue;
+      }
+      threads[key] = {
+        updatedAt: record.updatedAt,
+        ...(typeof record.searchDroppedAt === "string" &&
+        Number.isFinite(Date.parse(record.searchDroppedAt))
+          ? { searchDroppedAt: record.searchDroppedAt }
+          : {}),
+      };
+    }
+    this.threads = threads;
   }
 
   get(key: string): SessionRecord | null {
@@ -596,6 +629,41 @@ export class SessionStore {
       };
       await this.persist();
     });
+  }
+
+  /**
+   * Remember that the bot has taken part in this thread, with or without a
+   * stored session. `searchDropped: true` also records that a session was
+   * dropped because the run used Slack search, so the next run in the thread
+   * re-reads the history from Slack instead of silently starting blank.
+   */
+  async markThread(
+    channel: string,
+    threadTs: string,
+    options: { searchDropped?: boolean } = {},
+  ): Promise<void> {
+    const key = `${channel}:${threadTs}`;
+    const nowIso = new Date().toISOString();
+    await this.mutex.run(async () => {
+      const previous = this.threads[key];
+      this.threads = {
+        ...this.threads,
+        [key]: {
+          updatedAt: nowIso,
+          ...(options.searchDropped === true
+            ? { searchDroppedAt: nowIso }
+            : previous?.searchDroppedAt !== undefined
+              ? { searchDroppedAt: previous.searchDroppedAt }
+              : {}),
+        },
+      };
+      await this.persist();
+    });
+  }
+
+  /** The thread mark for one thread, or null. */
+  threadMark(channel: string, threadTs: string): ThreadMark | null {
+    return this.threads[`${channel}:${threadTs}`] ?? null;
   }
 
   /** Remove one session key (e.g. `!restart` in a thread). */
@@ -653,18 +721,34 @@ export class SessionStore {
           next[key] = record;
         }
       }
-      if (removed > 0) {
+      const nextThreads: Record<string, ThreadMark> = {};
+      let threadsRemoved = 0;
+      for (const [key, mark] of Object.entries(this.threads)) {
+        const updated = Date.parse(mark.updatedAt);
+        if (!Number.isFinite(updated) || now - updated > maxAgeMs) {
+          threadsRemoved += 1;
+        } else {
+          nextThreads[key] = mark;
+        }
+      }
+      if (removed > 0 || threadsRemoved > 0) {
         this.sessions = next;
+        this.threads = nextThreads;
         await this.persist();
       }
       return removed;
     });
   }
 
-  /** True when any user has a saved session in this thread (participation). */
+  /**
+   * True when the bot has taken part in this thread: a stored session, or a
+   * thread mark left behind by a session that was dropped (Slack search).
+   */
   hasThread(channel: string, threadTs: string): boolean {
-    const prefix = `${channel}:${threadTs}:`;
-    return Object.keys(this.sessions).some((key) => key.startsWith(prefix));
+    const key = `${channel}:${threadTs}`;
+    if (this.threads[key] !== undefined) return true;
+    const prefix = `${key}:`;
+    return Object.keys(this.sessions).some((session) => session.startsWith(prefix));
   }
 
   /** How many thread sessions this user owns (App Home). */
@@ -675,7 +759,11 @@ export class SessionStore {
   }
 
   private persist(): Promise<void> {
-    const payload: SessionsFile = { version: 1, sessions: this.sessions };
+    const payload: SessionsFile = {
+      version: 1,
+      sessions: this.sessions,
+      ...(Object.keys(this.threads).length > 0 ? { threads: this.threads } : {}),
+    };
     return writeJsonAtomic(this.filePath, payload);
   }
 }

@@ -9,6 +9,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  MAX_CALLBACK_CONNECTIONS,
   MAX_CALLBACK_URL_CHARS,
   OAUTH_STATE_TTL_MS,
   OAuthStateStore,
@@ -28,6 +29,7 @@ import {
 } from "../src/slackOAuth.ts";
 import { resolveOAuthPaths } from "../src/slackPaths.ts";
 import { startFakeSlackOAuth } from "./fakeSlack.ts";
+import { waitFor } from "./helpers.ts";
 
 const REDIRECT = "https://api.example.com/claude/slack/oauth/callback";
 
@@ -226,6 +228,35 @@ test("authorize: user scopes, exact redirect URI, state, no PKCE", () => {
   assert.equal(url.searchParams.get("response_type"), null);
 });
 
+test("state: peek never consumes, consume is single use", () => {
+  const store = new OAuthStateStore();
+  const issued = store.issue({ userId: "U1", teamId: "T1", enterpriseId: "E1" });
+  assert.deepEqual(store.peek(issued.state), {
+    userId: "U1",
+    teamId: "T1",
+    enterpriseId: "E1",
+  });
+  assert.equal(store.size, 1, "peek must not consume");
+  assert.equal(store.consume(issued.state)?.userId, "U1");
+  assert.equal(store.consume(issued.state), null);
+  assert.equal(store.peek(issued.state), null);
+  // Junk of any shape is cheaply null.
+  for (const junk of ["", "x".repeat(513), "not-a-state"]) {
+    assert.equal(store.peek(junk), null);
+  }
+});
+
+test("authorize: the workspace is pinned with the documented team parameter", () => {
+  const pinned = new URL(authorizeUrl(config(), "state-value", { team: "T0123" }));
+  assert.equal(pinned.searchParams.get("team"), "T0123");
+  // No team (unknown yet, or blank) means no parameter at all: an empty value
+  // would be malformed, and the caller refuses to issue the link anyway.
+  for (const team of [undefined, null, "", "  "]) {
+    const url = new URL(authorizeUrl(config(), "state-value", { team }));
+    assert.equal(url.searchParams.get("team"), null);
+  }
+});
+
 test("exchange: confidential client basic auth, code and redirect_uri", async () => {
   const fake = await startFakeSlackOAuth();
   try {
@@ -330,16 +361,54 @@ test("revoke: sends the token as a bearer and never in a URL", async () => {
   const fake = await startFakeSlackOAuth();
   try {
     fake.queue({ ok: true, revoked: true });
-    const ok = await revokeUserToken({
+    const outcome = await revokeUserToken({
       token: "fake-slack-user-token-A",
       fetchImpl: fake.fetch,
     });
-    assert.equal(ok, true);
+    assert.deepEqual(outcome, { ok: true });
     assert.equal(fake.requests[0]!.authorization, "Bearer fake-slack-user-token-A");
     assert.equal(fake.requests[0]!.form.token, "fake-slack-user-token-A");
   } finally {
     await fake.close();
   }
+});
+
+test("revoke: an already-revoked or invalid token is a success, a transport failure is not", async () => {
+  // Slack saying "there is nothing live here" must not read as a failure: the
+  // caller would keep retrying, and tell the user we could not revoke something
+  // that is already gone.
+  for (const error of ["token_revoked", "invalid_auth", "account_inactive", "expired_token"]) {
+    const fake = await startFakeSlackOAuth();
+    try {
+      fake.queue({ ok: false, error });
+      assert.deepEqual(
+        await revokeUserToken({ token: "fake-slack-user-token-A", fetchImpl: fake.fetch }),
+        { ok: true },
+        error,
+      );
+    } finally {
+      await fake.close();
+    }
+  }
+
+  const fake = await startFakeSlackOAuth();
+  try {
+    fake.queue({ ok: false, error: "ratelimited" });
+    assert.deepEqual(
+      await revokeUserToken({ token: "fake-slack-user-token-A", fetchImpl: fake.fetch }),
+      { ok: false, error: "ratelimited" },
+    );
+  } finally {
+    await fake.close();
+  }
+
+  const broken: typeof fetch = async () => {
+    throw new Error("connect ECONNREFUSED 127.0.0.1:1");
+  };
+  assert.deepEqual(await revokeUserToken({ token: "fake-slack-user-token-A", fetchImpl: broken }), {
+    ok: false,
+    error: "network",
+  });
 });
 
 test("parseAccessResponse: shape checks", () => {
@@ -394,16 +463,47 @@ test("identity: the token must be the requester, the same workspace and the app"
 
 test("identity: an enterprise grant may report no team but must report the org", () => {
   const expected = { userId: "U1", teamId: "T1", enterpriseId: "E1" };
-  assert.deepEqual(verifyTokenIdentity(token({ enterpriseId: "E1", teamId: null }), expected), {
+  // An org-level grant: no team, flagged as an org-wide install.
+  assert.deepEqual(
+    verifyTokenIdentity(
+      token({ enterpriseId: "E1", teamId: null, isEnterpriseInstall: true }),
+      expected,
+    ),
+    { ok: true },
+  );
+  // Slack documents `team` as a hint and drops it silently, so a member of
+  // another workspace in the same org can end up with a grant for that
+  // workspace. Same org, same user, same app: valid.
+  assert.deepEqual(verifyTokenIdentity(token({ enterpriseId: "E1", teamId: "T9" }), expected), {
     ok: true,
   });
-  assert.deepEqual(verifyTokenIdentity(token({ enterpriseId: "E1", teamId: "T9" }), expected), {
+  // No team and no org-level flag is not something Slack produces.
+  assert.deepEqual(verifyTokenIdentity(token({ enterpriseId: "E1", teamId: null }), expected), {
     ok: false,
     reason: "team",
   });
+  // Another organization is never accepted, and neither is another user.
   assert.deepEqual(verifyTokenIdentity(token({ enterpriseId: "E2" }), expected), {
     ok: false,
     reason: "enterprise",
+  });
+  assert.deepEqual(
+    verifyTokenIdentity(token({ enterpriseId: "E1", teamId: "T9", userId: "U2" }), expected),
+    { ok: false, reason: "user" },
+  );
+});
+
+test("identity: a plain workspace must be the same workspace (never an empty one)", () => {
+  const expected = { userId: "U1", teamId: "T1", enterpriseId: "" };
+  assert.deepEqual(verifyTokenIdentity(token({ teamId: null }), expected), {
+    ok: false,
+    reason: "team",
+  });
+  // A state with no team (should not happen: links are refused while it is
+  // unknown) can never match.
+  assert.deepEqual(verifyTokenIdentity(token(), { ...expected, teamId: "" }), {
+    ok: false,
+    reason: "team",
   });
 });
 
@@ -418,6 +518,7 @@ interface Harness {
   revoked: string[];
   mismatches: string[];
   logs: string[];
+  server: ReturnType<typeof createOAuthCallbackServer>;
   close(): Promise<void>;
 }
 
@@ -429,6 +530,11 @@ async function startCallback(
     limiter?: RateLimiter;
     throwOnStore?: boolean;
     states?: OAuthStateStore;
+    /** Revoke outcome (default: success). */
+    revoke?: (args: { token: string }) => Promise<{ ok: true } | { ok: false; error: string }>;
+    /** True when the minted token is already connected to another user. */
+    inUse?: (args: { accessToken: string }) => Promise<boolean>;
+    maxConcurrent?: number;
   } = {},
 ): Promise<Harness> {
   const states = options.states ?? new OAuthStateStore();
@@ -443,10 +549,12 @@ async function startCallback(
     exchange:
       options.exchange ??
       (async () => ({ ok: true as const, token: token() })),
-    revoke: async ({ token: value }) => {
-      revoked.push(value);
-      return true;
-    },
+    revoke:
+      options.revoke ??
+      (async ({ token: value }) => {
+        revoked.push(value);
+        return { ok: true as const };
+      }),
     onConnected: async ({ binding, token: minted }) => {
       if (options.throwOnStore) throw new Error("store failed");
       connected.push({ userId: binding.userId, accessToken: minted.accessToken });
@@ -454,6 +562,8 @@ async function startCallback(
     onMismatch: ({ reason }) => {
       mismatches.push(reason);
     },
+    ...(options.inUse ? { inUse: options.inUse } : {}),
+    ...(options.maxConcurrent !== undefined ? { maxConcurrent: options.maxConcurrent } : {}),
     ...(options.limiter ? { limiter: options.limiter } : {}),
     log: (message) => logs.push(message),
   });
@@ -467,6 +577,7 @@ async function startCallback(
     revoked,
     mismatches,
     logs,
+    server,
     close: () => server.close(),
   };
 }
@@ -593,7 +704,14 @@ test("callback: a denied consent never exchanges and stores nothing", async () =
     assert.equal(response.status, 200);
     assert.equal((await response.text()).includes("Connection cancelled"), true);
     assert.equal(harness.connected.length, 0);
-    assert.equal(harness.states.size, 1, "the state is left for its TTL, not consumed");
+    // The state is single use: a denial spends it, so the same link cannot be
+    // replayed against the exchange later.
+    assert.equal(harness.states.size, 0);
+    const replay = await fetch(
+      `${harness.baseUrl}/claude/slack/oauth/callback?code=c&state=${state}`,
+    );
+    assert.equal(replay.status, 400);
+    assert.equal(harness.connected.length, 0);
   } finally {
     await harness.close();
   }
@@ -653,20 +771,127 @@ test("callback: a very long URL is refused before parsing", async () => {
   }
 });
 
-test("callback: rate limited after the per-address budget", async () => {
-  const harness = await startCallback({ limiter: new RateLimiter({ maxPerKey: 3, maxTotal: 50 }) });
+test("callback: junk requests never spend the budget a real callback needs", async () => {
+  // Regression: the budget used to be keyed on the socket address, which behind
+  // a proxy is always the proxy's, and every junk path spent it. One attacker
+  // could then block every real callback.
+  const harness = await startCallback({ limiter: new RateLimiter({ maxPerKey: 2, maxTotal: 4 }) });
   try {
-    // Health checks are exempt (the platform may poll them); everything else is
-    // limited per address.
-    for (let index = 0; index < 5; index += 1) {
+    // Health checks are exempt (the platform may poll them).
+    for (let index = 0; index < 10; index += 1) {
       assert.equal((await fetch(`${harness.baseUrl}/healthz`)).status, 200);
     }
-    const statuses: number[] = [];
-    for (let index = 0; index < 5; index += 1) {
-      statuses.push((await fetch(`${harness.baseUrl}/nope`)).status);
+    // Plenty of junk: wrong paths, no state, guessed states, long URLs.
+    for (let index = 0; index < 20; index += 1) {
+      assert.equal((await fetch(`${harness.baseUrl}/nope`)).status, 404);
+      assert.equal((await fetch(`${harness.baseUrl}/claude/slack/oauth/callback?code=c`)).status, 400);
+      assert.equal(
+        (await fetch(`${harness.baseUrl}/claude/slack/oauth/callback?code=c&state=guess-${index}`)).status,
+        400,
+      );
     }
-    assert.deepEqual(statuses.slice(0, 3), [404, 404, 404]);
-    assert.deepEqual(statuses.slice(3), [429, 429]);
+    // A real callback still works afterwards.
+    const first = await harness.states.issue({ userId: "U1", teamId: "T1", enterpriseId: "" });
+    const response = await fetch(
+      `${harness.baseUrl}/claude/slack/oauth/callback?code=c&state=${first.state}`,
+    );
+    assert.equal(response.status, 200);
+    assert.equal(harness.connected.length, 1);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("callback: the budget is per Slack user, not per connection", async () => {
+  const harness = await startCallback({
+    limiter: new RateLimiter({ maxPerKey: 1, maxTotal: 50 }),
+    // The minted token belongs to whichever user's state reached the exchange,
+    // so the only refusal in this test is the budget.
+    exchange: async ({ config: _config, code }) => ({
+      ok: true,
+      token: token({ userId: code === "u2" ? "U2" : "U1" }),
+    }),
+  });
+  try {
+    const attempt = async (userId: string, code: string): Promise<number> => {
+      const state = harness.states.issue({ userId, teamId: "T1", enterpriseId: "" }).state;
+      return (
+        await fetch(`${harness.baseUrl}/claude/slack/oauth/callback?code=${code}&state=${state}`)
+      ).status;
+    };
+    assert.equal(await attempt("U1", "u1"), 200);
+    // The same user's second attempt inside the window is refused…
+    assert.equal(await attempt("U1", "u1"), 429);
+    // …but another user is unaffected: their own budget is separate.
+    assert.equal(await attempt("U2", "u2"), 200);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("callback: concurrent exchanges are capped, and the extra request is refused", async () => {
+  let started = false;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const harness = await startCallback({
+    maxConcurrent: 1,
+    exchange: async () => {
+      started = true;
+      await gate;
+      return { ok: true, token: token() };
+    },
+  });
+  try {
+    const a = harness.states.issue({ userId: "U1", teamId: "T1", enterpriseId: "" }).state;
+    const b = harness.states.issue({ userId: "U2", teamId: "T1", enterpriseId: "" }).state;
+    const first = fetch(`${harness.baseUrl}/claude/slack/oauth/callback?code=c&state=${a}`);
+    await waitFor(() => started, "the first exchange to start");
+    const second = await fetch(`${harness.baseUrl}/claude/slack/oauth/callback?code=c&state=${b}`);
+    assert.equal(second.status, 429);
+    release();
+    assert.equal((await first).status, 200);
+    assert.equal(harness.connected.length, 1);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("callback: a mismatch never revokes a token another user already has", async () => {
+  const harness = await startCallback({
+    exchange: async () => ({ ok: true, token: token({ userId: "U2" }) }),
+    inUse: async ({ accessToken }) => accessToken === "fake-slack-user-token-A",
+  });
+  try {
+    const state = harness.states.issue({ userId: "U1", teamId: "T1", enterpriseId: "" }).state;
+    const response = await fetch(
+      `${harness.baseUrl}/claude/slack/oauth/callback?code=c&state=${state}`,
+    );
+    assert.equal(response.status, 400);
+    assert.deepEqual(harness.revoked, []);
+    assert.equal(harness.connected.length, 0);
+    assert.ok(
+      harness.logs.some((line) => line.includes("already connected to another user")),
+      harness.logs.join("\n"),
+    );
+  } finally {
+    await harness.close();
+  }
+});
+
+test("callback: the server is bounded and survives socket errors", async () => {
+  const harness = await startCallback();
+  try {
+    assert.equal(harness.server.server.maxConnections, MAX_CALLBACK_CONNECTIONS);
+    assert.ok(harness.server.server.listenerCount("error") > 0);
+    // Emitting an error on the server logs it instead of taking the process down.
+    harness.server.server.emit("error", new Error("simulated socket error"));
+    assert.ok(
+      harness.logs.some((line) => line.includes("callback server error")),
+      harness.logs.join("\n"),
+    );
+    assert.equal((await fetch(`${harness.baseUrl}/healthz`)).status, 200);
   } finally {
     await harness.close();
   }
