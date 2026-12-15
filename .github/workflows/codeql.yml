@@ -1,0 +1,50 @@
+name: CodeQL
+
+# Code scanning for the TypeScript source and for the workflows themselves.
+# Free on a public repository, no secret needed. Scheduled runs only analyse:
+# they never promote, deploy or change the production branch.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "43 4 * * 3" # Wednesdays, 04:43 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Superseded pull-request scans are cancelled. On main, a scan that is already
+# going is never cancelled; GitHub keeps one waiting run per group, so a waiting
+# one is replaced by the newest commit, which contains the older one.
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # Uploading the results is the point of the job. On a pull request from a
+      # fork GitHub reduces this to read-only and the upload is skipped, which
+      # is expected.
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"

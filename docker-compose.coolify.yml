@@ -48,6 +48,18 @@ services:
       - OAUTH_PORT=${OAUTH_PORT:-}
       # Paths are deliberately fixed by the volumes below; do not let an
       # environment value move data outside them.
+    # Coolify writes its deployment variables to a `.env` file next to this
+    # compose file and already passes that file to every service ("Coolify adds
+    # its own .env file after the env files of each service", Coolify's Docker
+    # Compose docs), so nothing has to be listed here to receive them. One of
+    # them is the deploy commit, SOURCE_COMMIT: a runtime value, so no build
+    # argument and Advanced -> Build -> Source commit availability stays
+    # "Runtime only". The bot reports it from /healthz when it is a full
+    # 40-character SHA and omits it otherwise; nothing else is exposed.
+    #
+    # Do NOT add SOURCE_COMMIT to `environment:` above: a ${SOURCE_COMMIT}
+    # reference makes Coolify create an application variable of that name, and
+    # Coolify then stops injecting the real commit.
     # The OAuth callback server listens on OAUTH_PORT inside the container only:
     # Coolify's proxy (Traefik) routes the public path prefix here. No host port
     # is published, so the callback is reachable only through the proxy.

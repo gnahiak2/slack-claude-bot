@@ -37,6 +37,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type Server, type ServerResponse } from "node:http";
 
+import { parseCommit } from "./commit.js";
 import type { SlackOAuthPaths } from "./slackPaths.js";
 import { resolveOAuthPaths } from "./slackPaths.js";
 import {
@@ -747,6 +748,12 @@ export interface OAuthCallbackDeps {
   limiter?: RateLimiter;
   /** Overrides MAX_CONCURRENT_EXCHANGES (tests). */
   maxConcurrent?: number;
+  /**
+   * The commit this build runs, reported by `/healthz` so a deployment can be
+   * verified from outside. Anything that is not a full 40-character hex SHA is
+   * dropped, and the route then reports no commit at all.
+   */
+  commit?: string | null;
 }
 
 export interface OAuthCallbackServer {
@@ -794,6 +801,13 @@ export function createOAuthCallbackServer(deps: OAuthCallbackDeps): OAuthCallbac
   const paths = deps.config.paths;
   const landing = landingPaths(paths);
   const maxConcurrent = Math.max(1, deps.maxConcurrent ?? MAX_CONCURRENT_EXCHANGES);
+  // Parsed once, here: the route only ever reports a value that passed the
+  // shape check, whatever the caller passed in.
+  const commit = parseCommit(deps.commit);
+  const healthBody =
+    commit === null
+      ? JSON.stringify({ ok: true })
+      : JSON.stringify({ ok: true, commit });
   let active = 0;
 
   const server = createServer((request, response) => {
@@ -810,7 +824,7 @@ export function createOAuthCallbackServer(deps: OAuthCallbackDeps): OAuthCallbac
         respond(response, 405, PAGE_METHOD, { allow: "GET" });
         return;
       }
-      respond(response, 200, JSON.stringify({ ok: true }), {
+      respond(response, 200, healthBody, {
         "content-type": "application/json; charset=utf-8",
       });
       return;

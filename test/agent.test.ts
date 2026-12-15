@@ -78,15 +78,23 @@ test("agent options: effort, budget, plugins, fork, connector delivery and hooks
   assert.equal(plain.plugins, undefined);
 });
 
-test("agent env: the bot's own secrets are never copied into the agent env", () => {
+test("agent env: the bot's own secrets and deployment variables stay out of the agent env", () => {
+  // SOURCE_COMMIT and the COOLIFY_* values are in the bot's environment because
+  // Coolify passes its .env to the container; the agent must not inherit them,
+  // and the allowlist in buildAgentEnv is what guarantees that.
+  const deployCommit = "0123456789abcdef0123456789abcdef01234567";
   const saved = {
     SLACK_BOT_TOKEN: process.env.SLACK_BOT_TOKEN,
     SLACK_APP_TOKEN: process.env.SLACK_APP_TOKEN,
     ENCRYPTION_KEY: process.env.ENCRYPTION_KEY,
+    SOURCE_COMMIT: process.env.SOURCE_COMMIT,
+    COOLIFY_RESOURCE_UUID: process.env.COOLIFY_RESOURCE_UUID,
   };
   process.env.SLACK_BOT_TOKEN = "xoxb-bot-secret";
   process.env.SLACK_APP_TOKEN = "xapp-app-secret";
   process.env.ENCRYPTION_KEY = "0123456789abcdef".repeat(4);
+  process.env.SOURCE_COMMIT = deployCommit;
+  process.env.COOLIFY_RESOURCE_UUID = "coolify-resource-uuid";
 
   try {
     const env = buildAgentEnv(OAUTH, dirs);
@@ -97,6 +105,9 @@ test("agent env: the bot's own secrets are never copied into the agent env", () 
     assert.equal(env.SLACK_BOT_TOKEN, undefined);
     assert.equal(env.SLACK_APP_TOKEN, undefined);
     assert.equal(env.ENCRYPTION_KEY, undefined);
+    assert.equal(env.SOURCE_COMMIT, undefined);
+    assert.ok(!dumped.includes(deployCommit));
+    assert.equal(env.COOLIFY_RESOURCE_UUID, undefined);
 
     // The token goes through the SDK's env option only: Options has no argv
     // field for credentials, and the SDK spawns the CLI with `{ env }`.

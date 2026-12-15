@@ -1,0 +1,39 @@
+# Secret scanning for CI (.github/workflows/security.yml).
+#
+# The default gitleaks rule set is used unchanged; the only additions are three
+# exact fake values the test suite needs. Each entry is limited to one file and
+# to the exact secret gitleaks extracts (`regexTarget = "secret"`, anchored with
+# ^ and $), and `condition = "AND"` requires both to match. A real secret in the
+# same file, the same fake value anywhere else, or a longer token that merely
+# contains one of these literals is still reported.
+#
+# Why these are fake:
+#   test/activity.test.ts  the redaction test feeds this string through
+#                          describeTool and asserts it does not come back.
+#   test/redact.test.ts    the redaction test asserts the value is masked.
+#   test/agent.test.ts     a stand-in encryption key that the child-environment
+#                          test asserts is never passed to the agent.
+# None of them is, or ever was, a working Slack or Anthropic credential.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fake Slack bot token used by the tool-input redaction test."
+condition = "AND"
+paths = ['''^test/activity\.test\.ts$''']
+regexTarget = "secret"
+regexes = ['''^xoxb-secret-token-123$''']
+
+[[allowlists]]
+description = "Fake Slack app token used by the redaction test."
+condition = "AND"
+paths = ['''^test/redact\.test\.ts$''']
+regexTarget = "secret"
+regexes = ['''^xapp-1-A123-4567-abcdef$''']
+
+[[allowlists]]
+description = "Fake encryption key used by the child-environment test."
+condition = "AND"
+paths = ['''^test/agent\.test\.ts$''']
+regexTarget = "secret"
+regexes = ['''^0123456789abcdef$''']

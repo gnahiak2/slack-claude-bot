@@ -1,4 +1,4 @@
-// Seed a data/workspaces/agent-state layout using the origin/main image.
+// Seed a data/workspaces/agent-state layout using the production image.
 // Run inside that image as root with the usual compose mounts.
 import { readFileSync, lstatSync } from "node:fs";
 import path from "node:path";

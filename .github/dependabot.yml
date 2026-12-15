@@ -1,0 +1,47 @@
+# Dependency updates, once a week, grouped so a routine bump is one reviewable
+# pull request per ecosystem. Nothing here merges itself: every update is a
+# normal pull request that goes through CI and is merged by a person.
+version: 2
+
+updates:
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      # @types/node describes the runtime the image pins (node 22); a major bump
+      # would advertise APIs that runtime does not have. Move the image and this
+      # ignore together.
+      - dependency-name: "@types/node"
+        update-types: [version-update:semver-major]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      docker-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      # Dockerfile pins node 22-slim. A Node major is a deliberate migration
+      # (the bundled npm, the Python libraries and the Agent SDK CLI all have to
+      # be checked), never a drive-by update.
+      - dependency-name: "node"
+        update-types: [version-update:semver-major]

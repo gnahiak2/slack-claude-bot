@@ -5,6 +5,15 @@ on:
   push:
     branches: [main]
 
+# A new push to a pull request cancels the run it supersedes. A push to main is
+# a deployment: a run that is already going is never cancelled. GitHub keeps one
+# waiting run per group, so when several pushes to main arrive while one is
+# running, the waiting run is replaced by the newest commit, which contains the
+# older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -24,19 +33,90 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      - run: docker build .
+
+  # The job above runs the code; this one runs the image. The suites prove the
+  # privilege split, the upload race, the knowledge snapshots, the classifier
+  # sandbox, the Slack MCP proxy (a fake per-user token never reaches the
+  # agent), and that the data layout of the image in production still loads in
+  # this build and can be rolled back to. Every suite uses throw-away container
+  # names, volumes and fixed fake tokens; none needs a real Slack or Claude
+  # credential or any other secret. The upgrade baseline is the commit the
+  # public health route says is live (falling back to origin/production), so a
+  # push to main is compared against the previous release rather than against
+  # itself, and a commit production names but Coolify never ran is not used.
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The upgrade suite builds the origin/production image from git.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build the image once
+        run: docker build -t slack-claude-bot:ci .
+      - name: Container suites
+        env:
+          IMAGE: slack-claude-bot:ci
+          SKIP_BUILD: "1"
+        run: scripts/container-test/run.sh new
+      # The baseline is the commit the public health route says is live, not only
+      # what origin/production names: if an earlier verify-deploy failed,
+      # production can point at a commit Coolify never ran. The response is
+      # untrusted, so it is used only when it is exactly 40 lower-case hex
+      # characters and git confirms it is in production's history; otherwise the
+      # step falls back to origin/production and says why.
+      - name: Upgrade from the live release and roll back
+        env:
+          NEW_IMAGE: slack-claude-bot:ci
+          OLD_IMAGE: slack-claude-bot:production-baseline
+          PRODUCTION_REF: origin/production
+          HEALTH_URL: https://api.gnahiak2.dev/claude/healthz
+        run: |
+          set -euo pipefail
+
+          # Only the commit field, never the raw response. An empty value covers
+          # both "no answer" and "no commit yet".
+          live="$(curl -fsS -m 10 "$HEALTH_URL" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)"
+
+          baseline="$PRODUCTION_REF"
+          reason="the health route has not reported a commit yet"
+          if [ -n "$live" ]; then
+            if [[ ! "$live" =~ ^[0-9a-f]{40}$ ]]; then
+              reason="the health route reported a value that is not a 40-character lower-case SHA"
+            elif ! git cat-file -e "${live}^{commit}" 2>/dev/null \
+                 && ! git fetch --no-tags --quiet origin "$live" 2>/dev/null; then
+              reason="the health route reported a commit this clone cannot see"
+            elif ! git merge-base --is-ancestor "$live" "$PRODUCTION_REF" 2>/dev/null; then
+              reason="the commit the health route reports is not in $PRODUCTION_REF's history"
+            else
+              baseline="$live"
+              reason=""
+            fi
+          fi
+
+          if [ -n "$reason" ]; then
+            echo "Baseline: $PRODUCTION_REF ($(git rev-parse --short "$PRODUCTION_REF")) because $reason."
+          else
+            echo "Baseline: $live, the commit the health route says is live."
+          fi
+
+          OLD_REF="$baseline" NEW_IMAGE="$NEW_IMAGE" OLD_IMAGE="$OLD_IMAGE" \
+            scripts/container-test/upgrade.sh
 
   # Coolify deploys the `production` branch. It only ever moves forward to a
-  # commit on main that passed the job above.
+  # commit on main that passed the jobs above.
   promote:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: test
+    needs: [test, container]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
     concurrency: promote
     steps:
+      # The push below needs the checkout credential, so this is the one job
+      # that keeps it (zizmor's artipacked warning is expected here).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -47,3 +127,105 @@ jobs:
           else
             git push origin "$GITHUB_SHA:refs/heads/production"
           fi
+
+  # A deploy is not done when Coolify says so: until the swap, the container
+  # being replaced answers /healthz itself. The health route reports the commit
+  # it runs (from SOURCE_COMMIT), so this job waits for *this* commit, or a
+  # newer commit built on top of it, and fails the run if it never arrives.
+  verify-deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: promote
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Asked only whether a commit is an ancestor of another one.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Wait for this commit to answer
+        env:
+          HEALTH_URL: https://api.gnahiak2.dev/claude/healthz
+          TARGET_COMMIT: ${{ github.sha }}
+          DEADLINE_SECONDS: "600"
+          INTERVAL_SECONDS: "10"
+        run: |
+          set -euo pipefail
+
+          known() {
+            git cat-file -e "$1^{commit}" 2>/dev/null
+          }
+
+          # Where does the live commit stand relative to the one we deployed?
+          relation() {
+            local live="$1"
+            if [ "$live" = "$TARGET_COMMIT" ]; then
+              echo same
+            elif ! known "$live"; then
+              echo unknown
+            elif git merge-base --is-ancestor "$TARGET_COMMIT" "$live" 2>/dev/null; then
+              echo newer
+            elif git merge-base --is-ancestor "$live" "$TARGET_COMMIT" 2>/dev/null; then
+              echo older
+            else
+              echo unrelated
+            fi
+          }
+
+          live=""
+          body=""
+          problem="the health endpoint has not answered yet"
+          deadline=$(( $(date +%s) + DEADLINE_SECONDS ))
+          attempt=0
+
+          while :; do
+            attempt=$(( attempt + 1 ))
+            body="$(curl -fsS -m 10 "$HEALTH_URL" 2>/dev/null || true)"
+            live="$(printf '%s' "$body" | jq -r '.commit // empty' 2>/dev/null || true)"
+
+            # Anchored on the whole value: a multi-line answer cannot pass.
+            if [[ ! "$live" =~ ^[0-9a-f]{40}$ ]]; then
+              if [ -z "$body" ]; then
+                problem="the health endpoint did not answer"
+              else
+                problem="the health endpoint answered without a commit ($body)"
+              fi
+            elif [ "$live" = "$TARGET_COMMIT" ]; then
+              echo "deployed: $HEALTH_URL reports $TARGET_COMMIT (check $attempt)"
+              exit 0
+            else
+              # A newer deployment may be ahead of this run, and one can be
+              # pushed after an earlier fetch: retry for as long as the live
+              # commit is not in this clone, so the ancestry check has it.
+              if ! known "$live"; then
+                git fetch --no-tags --quiet origin main 2>/dev/null || true
+              fi
+              case "$(relation "$live")" in
+                newer)
+                  echo "deployed: $HEALTH_URL reports $live, built on top of $TARGET_COMMIT (check $attempt)"
+                  exit 0
+                  ;;
+                older)
+                  problem="the running container still reports $live, the commit before this one"
+                  ;;
+                same)
+                  problem="the running container reports $live"
+                  ;;
+                *)
+                  problem="the running container reports $live, which is not $TARGET_COMMIT and was not built on top of it"
+                  ;;
+              esac
+            fi
+
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::Deployment of $TARGET_COMMIT not verified after ${DEADLINE_SECONDS}s: $problem."
+              echo "Last check: GET $HEALTH_URL"
+              echo "Response: ${body:-<no response>}"
+              echo "Coolify may still be deploying the production branch, or the container did not receive SOURCE_COMMIT."
+              exit 1
+            fi
+            echo "check $attempt: $problem; retrying in ${INTERVAL_SECONDS}s"
+            sleep "$INTERVAL_SECONDS"
+          done

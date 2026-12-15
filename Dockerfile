@@ -64,6 +64,14 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
+# The base image's bundled npm (10.9.x) vendors cross-spawn 7.0.6, which has a
+# fixable CRITICAL advisory (argument injection through batch files on Windows).
+# The bot never uses that copy — npm here is a tool for the agent's shell — so
+# pin the current npm, which vendors no cross-spawn at all. Pinned on purpose:
+# the image should not change because a registry moved.
+RUN npm install -g --no-audit --no-fund npm@11.21.3 \
+    && npm cache clean --force
+
 # Fail the build early if the bundled CLI binary cannot execute on this image
 # (e.g. a missing libc/libstdc++ dependency).
 RUN set -eux; \
