@@ -35,12 +35,31 @@ export interface PhaseAction {
   repeat: number;
 }
 
+/**
+ * One subagent (an Agent tool call) and the nested work it is doing. Rendered
+ * under the phase with extra indentation, so the plan shows delegation without
+ * turning into a second transcript.
+ */
+export interface SubagentLine {
+  /** The Agent tool call id; nested events carry it as `parentId`. */
+  id: string;
+  /** Agent type, e.g. `researcher`. */
+  agent: string;
+  /** The latest nested action, cleaned and truncated. */
+  detail: string;
+  status: ActionStatus;
+  /** The nested tool call `detail` describes (for its tool_end). */
+  actionId: string;
+}
+
 export interface Phase {
   id: string;
   title: string;
   status: PhaseStatus;
   /** Newest first, so the most recent call is always the first line. */
   actions: PhaseAction[];
+  /** Oldest first; capped at MAX_SUBAGENTS_PER_PHASE. */
+  subagents: SubagentLine[];
   startedAt: number;
   /** Set once the phase ended; only then is a duration shown. */
   endedAt: number | null;
@@ -65,6 +84,8 @@ export const LABEL_LIMIT = 48;
 export const MAX_PHASES = 8;
 /** Action lines shown per phase. */
 export const DEFAULT_MAX_ACTIONS = 8;
+/** Subagent lines kept per phase (the plan stays a plan, not a transcript). */
+export const MAX_SUBAGENTS_PER_PHASE = 3;
 /** Total characters a rendered plan may use (section text limit is 3000). */
 export const ACTIVITY_TEXT_LIMIT = 2900;
 
@@ -207,6 +228,20 @@ export function describeTool(
       if (url.length === 0) return "reading a page";
       return `reading ${truncate(cleanDynamic(redact(domainOf(url))), LABEL_LIMIT - 8)}`;
     }
+    case "Agent":
+    case "Task": {
+      // The Agent tool call: the subagent type is the useful part. Its own
+      // nested work is rendered separately (see SubagentLine).
+      const agent = field(input, "subagent_type");
+      if (agent.length > 0) {
+        return `delegating to ${truncate(cleanDynamic(redact(agent)), LABEL_LIMIT - 14)}`;
+      }
+      const description = field(input, "description");
+      if (description.length > 0) {
+        return `delegating: ${truncate(cleanDynamic(redact(description)), LABEL_LIMIT - 12)}`;
+      }
+      return "delegating work";
+    }
     default: {
       const label = cleanDynamic(redact(name));
       return `using ${truncate(label, LABEL_LIMIT - 6) || "a tool"}`;
@@ -290,6 +325,14 @@ export class ActivityTracker {
         return this.startTool(event.id, event.name, event.input);
       case "tool_end":
         return this.endTool(event.id, event.ok);
+      case "subagent_start":
+        return this.startSubagent(event.id, event.agent, event.description);
+      case "subagent_action":
+        return this.subagentAction(event.parentId, event.id, event.name, event.input);
+      case "subagent_action_end":
+        return this.subagentActionEnd(event.parentId, event.id, event.ok);
+      case "subagent_end":
+        return this.endSubagent(event.parentId, event.ok);
       case "error":
         // The caller classifies the run; finishAll() paints the phases.
         return false;
@@ -314,6 +357,11 @@ export class ActivityTracker {
       for (const action of phase.actions) {
         if (action.status === "running") {
           action.status = outcome === "ok" ? "done" : "failed";
+        }
+      }
+      for (const line of phase.subagents) {
+        if (line.status === "running") {
+          line.status = outcome === "ok" ? "done" : "failed";
         }
       }
     }
@@ -341,7 +389,9 @@ export class ActivityTracker {
 
   /** True when at least one real tool produced an action line. */
   get hasActions(): boolean {
-    return this.phases.some((phase) => phase.actions.length > 0);
+    return this.phases.some(
+      (phase) => phase.actions.length > 0 || phase.subagents.length > 0,
+    );
   }
 
   /** Number of action lines (coalesced lines count once). */
@@ -403,6 +453,82 @@ export class ActivityTracker {
     return true;
   }
 
+  // -- subagents ------------------------------------------------------------
+
+  /**
+   * Open a nested line for one Agent tool call. The line lives under the phase
+   * that is being worked on; a provider that reports the subagent without a
+   * preceding tool call gets a phase of its own.
+   */
+  private startSubagent(id: string, agent: string, description: string): boolean {
+    if (this.findSubagent(id) !== null) return false;
+
+    const last = this.phases.at(-1);
+    const phase =
+      last && (last.status === "in_progress" || this.phases.length >= this.maxPhases)
+        ? last
+        : this.addPhase(sentenceTitle(description), `delegating to ${agent}`);
+
+    const name = truncate(cleanDynamic(redact(agent)), 24) || "subagent";
+    const detail = truncate(cleanDynamic(redact(description)), LABEL_LIMIT) || "working";
+
+    phase.subagents.push({
+      id,
+      agent: name,
+      detail,
+      status: "running",
+      actionId: "",
+    });
+    if (phase.subagents.length > MAX_SUBAGENTS_PER_PHASE) phase.subagents.shift();
+    return true;
+  }
+
+  /** A tool call inside a subagent becomes that subagent's current line. */
+  private subagentAction(
+    parentId: string,
+    id: string,
+    name: string,
+    input: unknown,
+  ): boolean {
+    const found = this.findSubagent(parentId);
+    if (found === null) return false;
+    if (isHiddenTool(name)) return false;
+
+    found.line.actionId = id;
+    found.line.detail = describeTool(name, input, this.options.workspaceDir);
+    found.line.status = "running";
+    return true;
+  }
+
+  private subagentActionEnd(parentId: string, id: string, ok: boolean): boolean {
+    const found = this.findSubagent(parentId);
+    if (found === null) return false;
+    if (found.line.actionId !== id) return false;
+    found.line.status = ok ? "done" : "failed";
+    return true;
+  }
+
+  private endSubagent(parentId: string, ok: boolean): boolean {
+    const found = this.findSubagent(parentId);
+    if (found === null) return false;
+    const status: ActionStatus = ok ? "done" : "failed";
+    if (found.line.status === status) return false;
+    found.line.status = status;
+    return true;
+  }
+
+  private findSubagent(
+    id: string,
+  ): { phase: Phase; line: SubagentLine } | null {
+    for (let index = this.phases.length - 1; index >= 0; index -= 1) {
+      const phase = this.phases[index];
+      if (!phase) continue;
+      const line = phase.subagents.find((entry) => entry.id === id);
+      if (line) return { phase, line };
+    }
+    return null;
+  }
+
   /**
    * Pick the phase the next action belongs to.
    *
@@ -445,6 +571,7 @@ export class ActivityTracker {
       title: truncate(title ?? fallback, LABEL_LIMIT) || fallback,
       status: "in_progress",
       actions: [],
+      subagents: [],
       startedAt: this.now(),
       endedAt: null,
       autoTitled: title === null,
@@ -459,6 +586,9 @@ export class ActivityTracker {
     phase.endedAt = this.now();
     for (const action of phase.actions) {
       if (action.status === "running") action.status = "done";
+    }
+    for (const line of phase.subagents) {
+      if (line.status === "running") line.status = "done";
     }
   }
 
@@ -524,7 +654,7 @@ export function outcomeTitle(outcome: ActivityOutcome): string {
   }
 }
 
-/** One phase, title line plus its indented action lines. */
+/** One phase, title line plus its indented action lines and subagents. */
 export function phaseLines(phase: Phase, maxActions = DEFAULT_MAX_ACTIONS): string[] {
   const duration =
     phase.endedAt === null ? "" : ` · ${formatDuration(phase.endedAt - phase.startedAt)}`;
@@ -533,6 +663,13 @@ export function phaseLines(phase: Phase, maxActions = DEFAULT_MAX_ACTIONS): stri
   for (const action of phase.actions.slice(0, maxActions)) {
     const repeat = action.repeat > 1 ? ` ×${action.repeat}` : "";
     lines.push(`  ${ACTION_ICONS[action.status]} ${action.label}${repeat}`);
+  }
+
+  // Nested work: a subagent and the call it is on right now, one indent deeper
+  // than the main loop's own actions.
+  for (const line of phase.subagents) {
+    const detail = truncate(line.detail, LABEL_LIMIT + 16);
+    lines.push(`    ${ACTION_ICONS[line.status]} ↳ ${line.agent} · ${detail}`);
   }
 
   return lines;

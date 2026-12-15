@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "sessions": {
+    "C1:1.0:U1": {
+      "sessionId": "sess-old",
+      "ownerUserId": "U1",
+      "updatedAt": "2026-12-13T10:00:00.000Z",
+      "lastTs": "1700000000.000100"
+    }
+  }
+}

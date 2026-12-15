@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { buildAgentEnv } from "../src/agent.ts";
+import { buildAgentEnv, buildAgentOptions } from "../src/agent.ts";
 import type { AgentDirs } from "../src/privileges.ts";
 
 const dirs: AgentDirs = {
@@ -31,6 +31,50 @@ test("agent env: the user's token lands only in its credential variable", () => 
   const apiEnv = buildAgentEnv(API, dirs);
   assert.equal(apiEnv.ANTHROPIC_API_KEY, API);
   assert.equal(apiEnv.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+});
+
+test("agent options: effort, budget, plugins, fork, connector delivery and hooks are wired", () => {
+  const options = buildAgentOptions(
+    {
+      prompt: "hello",
+      agent: dirs,
+      token: API,
+      model: "claude-opus-5-5",
+      effort: "high",
+      maxBudgetUsd: 1.5,
+      forkSession: true,
+      plugins: [{ type: "local", path: "/app/plugins/slack-skills", skipMcpDiscovery: true }],
+      mcpServers: {
+        stub: { type: "http", url: "https://mcp.example.com/mcp", headers: { Authorization: "secret" } },
+      },
+      extraPreToolUseHooks: [],
+    },
+    "sess-1",
+  );
+
+  assert.equal(options.effort, "high");
+  assert.equal(options.maxBudgetUsd, 1.5);
+  assert.equal(options.forkSession, true);
+  assert.equal(options.resume, "sess-1");
+  assert.deepEqual(options.plugins, [
+    { type: "local", path: "/app/plugins/slack-skills", skipMcpDiscovery: true },
+  ]);
+  assert.equal(options.skills, "all");
+  assert.deepEqual(options.settingSources, []);
+  // Connector auth headers must travel over stdin initialize, never argv.
+  assert.equal(options.mcpServersDelivery, "initialize");
+  assert.notEqual(options.mcpServersDelivery, "argv");
+  assert.equal(options.strictMcpConfig, true);
+  assert.equal(options.hooks?.PreToolUse?.[0]?.onFailure, "block");
+  // Without transient options none of them are invented.
+  const plain = buildAgentOptions(
+    { prompt: "hello", agent: dirs, token: API, model: "claude-opus-5-5" },
+    null,
+  );
+  assert.equal(plain.effort, undefined);
+  assert.equal(plain.maxBudgetUsd, undefined);
+  assert.equal(plain.forkSession, undefined);
+  assert.equal(plain.plugins, undefined);
 });
 
 test("agent env: the bot's own secrets are never copied into the agent env", () => {

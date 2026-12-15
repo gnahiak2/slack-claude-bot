@@ -1,4 +1,4 @@
-import { Mutex, readJsonFile, writeJsonAtomic } from "./store.js";
+import { Mutex, loadStoreData, readJsonFile, writeJsonAtomic } from "./store.js";
 
 /**
  * Duplicate-delivery guard for Slack events.
@@ -49,14 +49,16 @@ export class DedupeStore {
   }
 
   async init(): Promise<void> {
-    const parsed = await readJsonFile<DedupeFile>(this.filePath);
+    const data = loadStoreData<DedupeFile>(
+      this.filePath,
+      await readJsonFile<DedupeFile>(this.filePath),
+      { required: ["entries"] },
+    );
     this.entries = new Map();
 
-    if (parsed && parsed.version === 1 && parsed.entries) {
-      for (const [key, claimedAt] of Object.entries(parsed.entries)) {
-        if (!Number.isFinite(claimedAt)) continue;
-        this.entries.set(key, claimedAt);
-      }
+    for (const [key, claimedAt] of Object.entries(data.entries ?? {})) {
+      if (!Number.isFinite(claimedAt)) continue;
+      this.entries.set(key, claimedAt);
     }
 
     this.prune();

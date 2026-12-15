@@ -1,80 +1,245 @@
 # slack-claude-bot
 
-A Slack bot (Bolt for JS, Socket Mode) that relays messages to Claude through the
-[Claude Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk).
+A Slack bot that runs Claude for each Slack user on that user's own Claude
+credential. It uses [Bolt for JavaScript](https://slack.dev/bolt-js/) in Socket
+Mode and drives the
+[Claude Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk),
+so Claude can read and write files, run commands and search the web inside a
+private workspace. The whole thing runs in one Docker container: the bot holds
+the Slack tokens and the master encryption key, and every user's agent runs as
+that user's own unprivileged uid.
 
-Every Slack user connects **their own** Claude credential. Credentials are
-encrypted at rest (AES-256-GCM with per-user HKDF keys), never logged, and only
-ever exposed to the agent subprocess as `CLAUDE_CODE_OAUTH_TOKEN` or
-`ANTHROPIC_API_KEY`. The bot's own secrets (Slack tokens, master keys) are read
-from files, never from the environment.
+## How this compares with claude.ai and Claude Tag
 
-- Mention the bot in a channel, or DM it — replies always land in the thread.
-- While Claude works, the thread shows a live plan: phases of work with the tool
-  calls underneath them ("reading `src/app.ts`", "running `npm test`"), a short
-  "is running `npm test`…" status line, and the answer streaming in. A **Stop**
-  button on the plan cancels the run. A pure chat answer shows no plan at all.
-- The **Home** tab (App Home) is a per-user dashboard: connect or replace your
-  Claude credential, see which model you are on, and reset your thread sessions,
-  without typing a slash command.
-- Each user picks their own model with `/claude-model` (or `!model` in a DM or
-  thread), or for one message only with a leading `--model <alias|id|name>`. The
-  model used is shown in the footer of every answer
-  (`_done in 1m 3s · Opus 5.5_`).
-- Every answer also ends with its measured speed and token usage
-  (`_done in 1m 3s · Opus 5.5 · 84 tok/s · 12.3k in · 2.1k out · $0.04_`), the
-  live status line shows the rate while Claude writes, and `!stats` (or the
-  Home tab) shows today / last 7 days / all time with a 7-day sparkline. The
-  footer is configurable per user with `!stats on|off|full`.
-- Threads keep a Claude session (`resume`), so follow-ups have context. Sessions
-  are per Slack user: a second user's first message in the same thread gets a
-  compact transcript instead of someone else's session.
+This bot is a Slack front end for the Claude Agent SDK, not a claude.ai account
+client. This table is deliberately explicit about what is missing:
+
+| Capability | This bot | Difference vs claude.ai / Claude Tag |
+| --- | --- | --- |
+| Claude credential | Each Slack user stores their own OAuth token or API key; runs use only that credential | There is no workspace-wide Claude account, shared billing identity or automatic claude.ai sign-in |
+| Chat surface | Slack mentions, DMs, opted-in channel threads, and the Home tab | Not a standalone web chat app; conversation lives in Slack threads |
+| Connectors | Per-user HTTPS remote MCP servers added as `http`/`sse`; tools ask for approval before each call unless read-only or always allowed | **No claude.ai connectors**, no connector catalogue/sync, no local stdio connectors; `readOnlyHint` comes from the server and is not trustworthy on its own |
+| Memory | Personal notes and per-channel notes (`remember` / `!memory`) | **No account memory**: claude.ai memories are not imported or synced, and notes are not shared across users or channels |
+| Past chats | Per-thread sessions in `data/sessions.json` with transcripts in the user's `agent-state/<uid>/claude` | **No past chats** from claude.ai and no cross-thread chat history UI; `/claude-reset`, `!restart` and `!fork` are the session tools |
+| Projects | Channel settings (instructions, defaults, participation, budget) and channel knowledge files | **No claude.ai projects**, project knowledge bases or synced instructions across workspaces |
+| Hosted artifacts | Workspace files under `workspaces/<slackUserId>/`, uploaded to Slack with `send_file` or research report upload | **No hosted artifacts** or claude.ai artifact viewer; files stay in the container workspace until sent |
+| Voice | Text only | **No voice mode**, transcription or speech output |
+| Skills | Root-owned bundled local plugin plus user `skills/<name>/SKILL.md` folders in their workspace | Not the claude.ai skill directory; workspace settings and hooks are not loaded |
+| Research | `!research` delegates to the `researcher` subagent, writes a report file with cited URLs and sends a summary | Not claude.ai Deep Research; quality depends on the configured model and available web tools |
+| Scheduled runs | In-process scheduler (`create_schedule` / `!tasks`) | Not claude.ai scheduled tasks; missed runs are skipped after an hour and state lives in `data/schedules.json` |
+
+## Features
+
+- Mention the bot in a channel or DM it. Answers always land in the thread.
+- **Images and PDFs** attached to a Slack message are both saved under the
+  sender's workspace and passed inline to Claude through magic-byte-checked
+  content blocks; unsupported or oversized files stay readable in the workspace
+  and the bot tells the user which attachments were not included inline.
+- **Effort** is saved per user with `!effort low|medium|high|xhigh|max|default`
+  or picked on the Home tab, and passed to the SDK's `effort` option (with a
+  retry without the option if a model rejects it). Channel defaults apply when a
+  user has no preference; user preferences win.
+- **Clarifying questions**: the in-process `ask_user` MCP tool posts an
+  Answer questions card, opens a Slack modal (up to 4 questions, 2-4 options
+  each, optional multi-select and free text), and resolves only for the
+  requester through the approval registry (10 minutes, cancelled by Stop). It is
+  not the CLI's built-in AskUserQuestion and is unavailable to subagents and
+  scheduled runs.
+- **Channel settings** via `!configure` (a button opens the modal because
+  messages carry no `trigger_id`): instructions, default model/effort,
+  participation and monthly budget. Non-guest channel members can change
+  model/effort; instructions (admin-only by default, `CHANNEL_INSTRUCTIONS_EDITORS`),
+  `auto` participation and the budget require a workspace admin or owner
+  verified with `users.info`. Changes are announced in the channel, and an
+  instruction change shows the full new text and who made it. Instructions are
+  sealed at rest and injected through `formatChannelInstructions` into every run
+  there, labelled as member-written preferences that cannot authorise tool use,
+  reveal secrets or override the person asking.
+- **Participation**: `mention` (default), `thread` (unmentioned replies in
+  threads where Claude already replied) and `auto` (classifies top-level
+  questions with a cheap call using the message author's own credential, with
+  strict per-user/per-channel limits and silence on any error). Bots, itself,
+  edits and muted threads are never answered. `!mute` / `!unmute` are per
+  thread, and a requester's thumbs-down reaction on a Claude reply mutes the
+  thread.
+- **Connectors**: users add remote HTTPS MCP servers from `!connectors` or the
+  Home tab; URLs are checked with DNS, secrets are encrypted at rest and masked
+  in Slack, servers are passed only to that user's runs over the SDK's default
+  `initialize` MCP delivery (never `argv`), and connector tool calls require the
+  requester's approval through a PreToolUse hook that holds under
+  `bypassPermissions` unless the tool declares read-only or the user chose
+  Always allow this tool.
+- **Budgets**: monthly personal and channel budgets are checked before every
+  run including scheduled ones, the remaining budget is passed as
+  `maxBudgetUsd`, spend is recorded afterwards (stopped and failed runs record a
+  best-known cost, marked as an estimate when the provider reported none),
+  75%/90% warnings are posted and blocked runs explain why; `!budget <usd>|off`
+  sets a personal limit and subscription amounts are labelled as notional
+  estimates. Budgets are not a hard security limit: every user runs on their own
+  Claude credential and can spend on it outside this bot.
+- **Skills**: original bundled skills for documents (`.docx`), spreadsheets
+  (`.xlsx`), slides (`.pptx`) and research ship in a root-owned local plugin in
+  the image with pinned Python libraries; users can add plain
+  `skills/<name>/SKILL.md` folders in their own workspace, loaded only for their
+  runs without enabling workspace settings or hooks. `!skills` lists them.
+- **Channel knowledge**: `@Claude !knowledge add` with an attachment stores
+  size-capped reference files for that channel; `!knowledge` lists/removes them.
+  Files are available read-only only to runs in that channel by verified
+  non-guest members and are materialized per run from root-only storage.
+- **Research**: `!research <question>` runs a multi-source research prompt with
+  the researcher subagent and cited sources, uploads a Markdown report file and
+  posts a short summary.
+- **Session commands**: `!status` (model, effort, context/session, connectors,
+  budget), `!restart` (fresh session in this thread), `!fork <prompt>`
+  (`forkSession` into a new thread, owner only).
+- While Claude works, a live plan shows phases of work with the tool calls under
+  them (for example reading `src/app.ts` or running `npm test`), a one-line
+  status, and the answer streaming in. A **Stop** button cancels the run. A
+  plain chat answer shows no plan at all.
+- Each user selects their own model with `/claude-model` (or `!model`), or
+  overrides it for one message with a leading `--model <name>`. The model that
+  ran is shown in the answer's footer.
+- Every answer ends with its duration and model, plus tokens, speed and cost
+  when available (`_done in 1m 3s · Opus 5.5 · 84 tok/s · 12.3k in · 2.1k out ·
+  $0.04_`). `STATS_FOOTER=full` adds turns, API time and a per-model breakdown.
+  `!stats` shows today, the last 7 days and all time.
+- Threads keep a Claude session, so follow-ups have context. Sessions are per
+  Slack user: if a second user joins a thread, their first message gets a compact
+  transcript of the thread instead of someone else's session.
 - Each user gets a private workspace at `workspaces/<slackUserId>/` and private
-  Claude state at `agent-state/<uid>/`, both owned by **their own numeric uid**,
-  so one user's Claude cannot read another's files or transcripts.
-- Files attached to a DM or mention are downloaded into the sender's workspace
+  Claude state at `agent-state/<uid>/`, both owned by their own numeric uid, so
+  one user's agent cannot read another user's files or transcripts.
+- Files attached to a DM or mention are downloaded into the sender's workspace,
   and Claude can read them (images, PDFs, text).
-- Everything runs in one Docker container. The agent's Bash tool is confined to
-  that container **and** runs as a per-user unprivileged uid, so it cannot read
-  the bot's secrets (see [Security model](#security-model)).
+- Claude can use a small set of **Slack tools**: list and read conversations it
+  is allowed to see, read the current thread, look up a user's display name,
+  react to the message, upload a file from its workspace, and post a message
+  somewhere else — the last one only after the person who asked approves the
+  exact text in Slack.
+- **Memory**: `remember`, `list_memories` and `forget` (plus `!memory`) keep
+  encrypted notes in a personal scope (only that user's runs) or a channel scope
+  (only that channel's runs; any non-guest channel member can list or remove
+  them). Notes are injected into every run, including resumed sessions.
+- **Scheduled tasks**: `create_schedule`, `list_schedules` and `cancel_schedule`
+  (plus `!tasks`) run a prompt later with the owner's credential, model,
+  workspace and uid. Creating one shows the exact schedule, timezone, prompt and
+  destination for approval; each run posts a new top-level message and answers
+  in its thread.
+- Claude can delegate to three subagents (researcher, coder, reviewer) whose
+  work appears as nested lines in the live plan. Subagents have no Slack access.
+- The **Home** tab is a per-user dashboard: connect or replace a Claude
+  credential, pick a model and effort, add/manage connectors, see usage, manage
+  memory and scheduled tasks, and reset thread sessions (bounded to Slack's 100
+  block limit).
+- `!help` lists every slash and text command.
 
-## Setup
+## How it works
 
-### 1. Create the Slack app
+```
+Slack (Socket Mode)  ->  src/index.ts       triggers, commands, modals, App Home wiring
+                         src/commandRuntime.ts  bang commands, settings, Home publishing
+                         src/runService.ts  shared run path (interactive + scheduled)
+                         src/scheduledRunner.ts  runs claimed jobs through runService
+                         src/agent.ts       Agent SDK query + minimal child env + hooks
+                         src/slackTools.ts  in-process Slack MCP server (per run)
+                         src/askUser.ts     ask_user tool + clarifying-question modal
+                         src/memoryTools.ts, src/scheduleTools.ts  memory/schedule tools
+                         src/connectors.ts, src/connectorApproval.ts  MCP connectors + approvals
+                         src/channelConfig.ts, src/channelPolicy.ts  channel settings + rules
+                         src/participation.ts, src/replyRegistry.ts  unprompted messages, mutes
+                         src/budget.ts      monthly budgets + warnings
+                         src/runQueue.ts    global/per-user run caps + fair queue
+                         src/pricing.ts     token-price estimates for stopped runs
+                         src/blockLimits.ts Slack Block Kit limit validator
+                         src/slackGate.ts   ALLOWED_SLACK_USER_IDS for every surface
+                         src/idRef.ts       exact/6+ character id resolution
+                         src/knowledge.ts   channel knowledge store + read-only snapshots
+                         src/skills.ts      bundled/user SKILL.md plugins
+                         src/promptContent.ts  images/PDFs inline content blocks
+                         src/effort.ts      effort preferences + unsupported retry check
+                         src/research.ts    research prompt + report path
+                         src/slackAccess.ts who may touch which conversation
+                         src/slackApi.ts    paged Slack lookups, 429 handling
+                         src/approvals.ts   approval + clarification registry (once, owner only)
+                         src/memory.ts, src/schedules.ts  encrypted notes and tasks
+                         src/fileRead.ts    workspace file read via setpriv
+                         src/live.ts        plan, status, streaming, Stop
+                         src/activity.ts    tool calls -> phases (pure)
+                         src/adapters/agentSdk.ts  SDK messages -> neutral events
+                         src/home.ts        per-user Home view (pure)
+                         src/store.ts       encrypted credential + session stores
+                         plugins/slack-skills/  bundled original skills plugin (image)
+```
 
-1. Go to <https://api.slack.com/apps> → **Create New App** → **From an app
-   manifest** and paste [`slack-manifest.yaml`](./slack-manifest.yaml). It
-   already declares the four slash commands under
-   `features.slash_commands` (Socket Mode apps need no request URL):
-   - `/claude-login` — connect your credential
-   - `/claude-logout` — delete your credential
-   - `/claude-reset` — clear your thread sessions
-   - `/claude-model` — show or change your model
+Slack never sees an Agent SDK type. `src/agent.ts` emits provider-neutral
+`AgentEvent`s through `src/adapters/agentSdk.ts`, and `src/live.ts` renders those
+as Block Kit and streamed text. Swapping the backend only requires a new adapter.
 
-   It also enables **App Home** (`features.app_home.home_tab_enabled: true`) and
-   subscribes to `app_home_opened`, so the Home tab is rebuilt for the person
-   looking at it.
-2. Install the app to your workspace.
+## Quick start
+
+### Prerequisites
+
+- Docker with Compose v2.
+- A Slack workspace where you can install apps.
+- A Claude credential per user: a token from `claude setup-token`
+  (`sk-ant-oat…`) or a Claude Console API key (`sk-ant-api…`).
+- Node.js 20 or newer, only for local development (`engines` in
+  `package.json`; the image uses Node 22).
+
+### 1. Clone the repository
+
+```sh
+git clone https://github.com/gnahiak2/slack-claude-bot.git
+cd slack-claude-bot
+```
+
+### 2. Create the Slack app
+
+1. Go to <https://api.slack.com/apps> -> **Create New App** -> **From an app
+   manifest**, pick the workspace and paste
+   [`slack-manifest.yaml`](./slack-manifest.yaml).
+2. Install the app to the workspace (**Install App**).
 3. Create an **App-Level Token** with the `connections:write` scope
-   (**Basic Information → App-Level Tokens**).
+   (**Basic Information** -> **App-Level Tokens**). This is the `xapp-…` token.
+4. Copy the bot token (`xoxb-…`) from **OAuth & Permissions**.
 
-The manifest requests `channels:history`, `groups:history`, `mpim:history`
-(full thread transcripts for context) and `files:read` (attachments), on top of
-the event/command scopes. Publishing the Home tab (`views.publish`) needs no
-extra scope; it is per user, so only that person sees their own dashboard. It
-also subscribes to `message.channels` and `message.groups`, but only so `!stop`
-and `!model` / `!stats` work in a channel thread: every other channel message is ignored
-before any work is done. Whenever a scope **or an event subscription or a slash
-command** changes you must **reinstall the app and re-authorise it** (OAuth &
-Permissions → *Reinstall to Workspace*), otherwise Slack keeps issuing tokens
-without the new scopes and the new events never arrive. That includes this version: App Home
-and `app_home_opened` are new, so **reinstall the app** after updating the
-manifest, or the Home tab stays empty and never refreshes. The live plan, Stop
-button and streaming only need `chat:write`, which the app already has.
-(Re-pasting the manifest on an existing app is fine; it keeps the existing
-secrets.)
+The manifest declares four slash commands (`/claude-login`, `/claude-logout`,
+`/claude-reset`, `/claude-model`), the Home tab, and these bot scopes:
 
-### 2. Configure
+| Scope | Used for |
+| --- | --- |
+| `app_mentions:read` | `app_mention` events |
+| `chat:write` | posting and editing messages, the Stop button, streaming, approval cards |
+| `commands` | the slash commands |
+| `im:history`, `im:read`, `im:write` | DM messages and replies |
+| `channels:history`, `groups:history`, `mpim:history` | reading the current thread for context and the Slack tools' `read_channel` |
+| `files:read` | downloading user attachments |
+| `channels:read`, `groups:read`, `mpim:read` | listing conversations and checking membership (`conversations.info`, `users.conversations`) |
+| `users:read` | `get_user` (display name, title, timezone only) and telling whether a requester is a guest |
+| `reactions:write` | `add_reaction` |
+| `reactions:read` | `reaction_added`: a requester's thumbs-down on a Claude reply mutes the thread |
+| `files:write` | `send_file` (`files.uploadV2`) and research report upload |
+
+**Existing installs must update the manifest and reinstall.** The Slack tools
+need the `*:read`, `users:read`, `reactions:write` and `files:write` scopes,
+which older manifests did not request. Copy the `oauth_config.scopes` block
+from `slack-manifest.yaml` into your app (**Features** -> **App Manifest** ->
+edit, or re-paste the whole manifest and keep your tokens) and then
+**Reinstall to Workspace** (**OAuth & Permissions**). Until you do, Slack keeps
+issuing tokens without those scopes, and the tools that need them fail with a
+missing-scope error.
+
+It subscribes to `app_mention`, `message.im`, `app_home_opened`,
+`message.channels`, `message.groups` and `reaction_added`. Channel/group
+messages are used for `!` commands, muted threads, opted-in thread replies and
+auto-participation; everything else is dropped before any work is done. Socket
+Mode needs no request URL. If you change a scope, event subscription or slash
+command, reinstall and re-authorise the app (**OAuth & Permissions** ->
+**Reinstall to Workspace**), otherwise Slack keeps issuing tokens without the
+new permissions and the new events never arrive. Existing installs must add
+`reactions:read` and the `reaction_added` event for thumbs-down mutes.
+
+### 3. Configure
 
 ```sh
 cp .env.example .env          # non-secret settings only
@@ -89,16 +254,16 @@ cp .env.example .env          # non-secret settings only
 | `secrets/slack_app_token` | `xapp-…` app-level token (`connections:write`) |
 | `secrets/encryption_keys` | `<keyId>:<64 hex chars>` master keys, one per line |
 
-It never overwrites existing files unless you pass `--force` (which generates a
-new master key and makes every stored credential unreadable — users then have to
-run `/claude-login` again). `./secrets` is in `.gitignore` and `.dockerignore`.
+Existing files are kept; `--force` replaces them and generates a new master key,
+which makes every stored credential unreadable (each user then has to run
+`/claude-login` again). `./secrets` is ignored by git and by the Docker build.
 
 The bot refuses to start if `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` or
-`ENCRYPTION_KEY` are set as environment variables: an env var is visible in
+`ENCRYPTION_KEY` is set as an environment variable: an env var is visible in
 `docker inspect` and `/proc/<pid>/environ`. For local `npm run dev` only,
-`ALLOW_INSECURE_ENV_SECRETS=1` re-enables them and logs a loud warning.
+`ALLOW_INSECURE_ENV_SECRETS=1` re-enables them and logs a warning.
 
-### 3. Run
+### 4. Run
 
 ```sh
 mkdir -p data workspaces agent-state   # bind-mount targets
@@ -106,186 +271,536 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-Compose mounts `./secrets/<name>` at `/run/secrets/<name>`. Those are bind
-mounts, so **the host file's mode is what the container sees**: keep them `600`
-(the startup check rejects anything group/world readable). To point at a
-different file, set `<NAME>_FILE` (e.g. `SLACK_BOT_TOKEN_FILE=/etc/slack/token`);
+Compose mounts `./secrets/<name>` at `/run/secrets/<name>`. These are bind
+mounts, so the host file's mode is what the container sees: keep them `600`
+(startup rejects anything group- or world-readable). To use a different path,
+set `<NAME>_FILE`, for example `SLACK_BOT_TOKEN_FILE=/etc/slack/token`;
 otherwise `/run/secrets/<name>` is used.
 
-On every start the bot (re)applies this ownership inside the bind mounts:
-`data/` is `root:root 0700`, `workspaces/` and `agent-state/` are
-`root:root 0755`, and every per-user directory is handed to that user's own uid
+On every start the bot reconciles ownership inside the bind mounts: `data/`
+becomes root-owned `0700`, `workspaces/` and `agent-state/` become root-owned
+`0755`, and each per-user directory is handed to that user's uid
 (`workspaces/<slackUserId>/` and `agent-state/<uid>/` are `<uid>:0 0710`; the
 private `home/`, `claude/` and `tmp/` inside are `<uid>:<uid> 0700`). `data/` is
 root-only, so read it with `sudo cat data/users.json` (the values are sealed
-anyway). Under rootless or userns-remapped Docker those per-user files show up
-on the host as subuids (e.g. `102000`); that is expected.
+anyway). Under rootless or userns-remapped Docker those per-user files appear on
+the host as subuids (for example `102000`); that is expected.
 
-The container runs as root **only** so it can chown each user's directories and
-drop to that user's uid when it starts the Claude CLI; it keeps four
-capabilities (`SETUID`, `SETGID`, `SETPCAP`, `CHOWN`) and `no-new-privileges`.
-See [Security model](#security-model).
+Root only ever touches a per-user directory itself (`workspaces/<id>`,
+`agent-state/<uid>`: lstat, chown, chmod), never what is inside, because those
+are agent-writable. Work inside them (creating `home/`, `claude/`, `tmp/`,
+`uploads/`, writing files) is done by a helper running as that uid. A workspace
+owned by some other uid (an old shared-uid install) is refused with a message
+telling you to `chown -R` it offline instead of being walked as root. The only
+root-written tree read by an agent is the per-run knowledge snapshot under
+`agent-state/knowledge/`, which is also fully root-controlled.
 
-### 4. Connect Claude (each user)
+The root filesystem is read-only (`read_only: true`) with a `/tmp` tmpfs; every
+other writable path is one of the three volumes. If a custom setup needs
+another writable path, add a tmpfs or volume for it in `docker-compose.yml`.
 
-In Slack, run `/claude-login` and paste either:
+A store file under `data/` that is not valid JSON makes the bot refuse to start
+(a copy is kept as `<name>.corrupt-<timestamp>`, mode 0600, and the original is
+left in place); restore a good copy and restart.
 
-- a token from `claude setup-token` locally (`sk-ant-oat…`), or
-- a Claude Console API key (`sk-ant-api…`).
+The container runs as root **only** so it can hand each user's directories to
+that user's uid and drop privileges before starting Claude. It keeps four
+capabilities (`SETUID`, `SETGID`, `SETPCAP`, `CHOWN`), drops all others, and sets
+`no-new-privileges`.
 
-Then DM the bot, mention it in a channel, or attach a file.
+### 5. Connect Claude (each user)
 
-> **Credential note.** `claude setup-token` authenticates with a *personal*
-> Claude subscription, and Anthropic's terms may restrict using subscription
+In Slack, run `/claude-login` and paste either a token from `claude setup-token`
+or a Claude Console API key. Then DM the bot, mention it in a channel, or attach
+a file.
+
+> **Credential note.** `claude setup-token` authenticates with a personal Claude
+> subscription, and Anthropic's terms may restrict using subscription
 > credentials through third-party or shared applications. For a shared or
 > team-wide bot, set `ALLOWED_CREDENTIAL_TYPES=api` and have each user paste a
-> **Console API key** instead, so usage is billed to the correct account under
-> the API terms. With `ALLOWED_CREDENTIAL_TYPES=api`, `/claude-login` refuses
-> OAuth tokens and any previously stored OAuth token is refused at run time with
-> a re-login prompt (same for the reverse, `ALLOWED_CREDENTIAL_TYPES=oauth`).
+> **Console API key**, so usage is billed to the correct account under the API
+> terms. With `ALLOWED_CREDENTIAL_TYPES=api`, `/claude-login` refuses OAuth
+> tokens and any previously stored OAuth token is refused at run time with a
+> re-login prompt (and the reverse for `ALLOWED_CREDENTIAL_TYPES=oauth`).
 
 ## Commands
 
+| Slash command | What it does |
+| --- | --- |
+| `/claude-login` | Opens a modal to store or replace your Claude credential. |
+| `/claude-logout` | Deletes your stored credential, pauses your scheduled tasks, cancels your pending approvals/questions and stops your running work. |
+| `/claude-reset` | Forgets every thread session you own; the next message starts fresh. |
+| `/claude-model` | Shows a picker for your model, or sets it directly. |
+
+Text commands work in a DM, in a channel or group thread the bot is in, or
+alongside an `@Claude` mention:
+
 | Command | What it does |
 | --- | --- |
-| `/claude-login` | Opens a modal to store/replace your Claude credential. |
-| `/claude-logout` | Deletes your stored credential. |
-| `/claude-reset` | Forgets every thread session you own (next message starts fresh). |
-| `/claude-model` | Shows a picker for your model, or sets it: `/claude-model sonnet` or `/claude-model Opus 5.5`. |
-
-Text commands work wherever the bot can read your message — a DM, a channel or
-group thread the bot is in, or alongside an `@Claude` mention:
-
-| Command | What it does |
-| --- | --- |
-| `!model` | Replies to you only with your current model and the same picker as `/claude-model`. Picking one saves it and refreshes your Home tab. |
-| `!model sonnet` | Sets your saved model (aliases and the allow list are the same as `/claude-model`); `!model default` resets it. |
-| `!stats` | Replies to you only with your usage: today, last 7 days and all time (runs, tokens in/out, average tok/s, cost per `SHOW_COST`, most used model) plus a 7-day sparkline. |
-| `!stats on` / `off` / `full` | Sets your stats footer: compact (default), off, or full (adds turns, API time and a per-model breakdown). |
+| `!help` | Replies to you only with the full list of slash and text commands. |
+| `!model` | Replies to you only with your current model and a picker. |
+| `!model sonnet` | Sets your saved model (`!model default` resets it). |
+| `!effort` | Shows your effort level and a picker; `!effort low\|medium\|high\|xhigh\|max\|default` sets or resets it. |
+| `!configure` | Replies ephemerally with a button that opens the channel settings modal (instructions, default model/effort, participation, monthly budget). |
+| `!mute` / `!unmute` | Mutes this thread for 24 hours or unmutes it (shared channels; only the thread's starter, someone whose request Claude answered there, or a workspace admin). |
+| `!connectors` | Lists your remote MCP connectors and offers Add / Enable / Disable / Remove; `!connectors enable\|disable\|remove <name>` also works. |
+| `!skills` | Lists bundled skills and your workspace `skills/<name>/SKILL.md` skills (read as your uid). |
+| `!knowledge` | Lists this channel's knowledge files; `@Claude !knowledge add` with an attachment adds one; `!knowledge remove <id>` removes one. |
+| `!research <question>` | Runs multi-source research with the researcher subagent, uploads a report file with cited sources and posts a short summary. |
+| `!status` | Replies ephemerally with your model, effort, thread session/context state, connectors and budget. |
+| `!restart` | Forgets your session in this thread; the next message starts fresh. |
+| `!fork <prompt>` | Forks your session in this thread into a new thread (only the owner of a session can fork it). |
+| `!budget` / `!budget <usd>` / `!budget off` | Shows personal and channel monthly budgets (subscription spend labelled as a notional estimate), sets or clears a personal monthly limit. |
+| `!stats` | Replies to you only with today / last 7 days / all time usage and a 7-day sparkline. |
+| `!stats on` / `off` / `full` | Sets your stats footer (compact, off, or full; `compact` and `none` are accepted too). |
 | `!stats all` | Admins only (`ADMIN_SLACK_USER_IDS`): workspace totals and the five users with the most tokens. |
 | `!stop` | Stops the run you started in that thread. |
+| `!memory` | Replies ephemerally with your personal notes (and, in a channel where you are a non-guest member, that channel's notes). `!memory channel` asks for just channel notes. |
+| `!memory forget <id>` | Removes one note from your personal scope (or the current channel's scope in a shared channel). The id must be exact or an unambiguous prefix of at least 6 characters. |
+| `!memory clear` | Shows confirmation buttons to clear your personal notes and, where allowed, this channel's notes. |
+| `!tasks` | Lists only your own scheduled tasks, ephemerally. |
+| `!tasks pause <id>` / `resume <id>` / `delete <id>` | Pauses, resumes or deletes one of your own scheduled tasks; another user's id is treated as not found, and the id must be exact or an unambiguous prefix of at least 6 characters. |
 
-Everything the commands do is also on the bot's **Home** tab, which is built per
-user: connect/replace/disconnect the credential, pick a model, and reset your
-sessions. Set `ALLOWED_SLACK_USER_IDS=U123,U456` to restrict the bot to specific
-users; everyone else gets a polite refusal.
+A text command must be the whole message (after any bot mention). `!models` or
+`!model` inside a longer sentence is an ordinary prompt. `!model`, `!stats`,
+`!memory`, `!tasks` and `!help` reply ephemeral in the same channel and thread;
+responses that show personal notes are always ephemeral (or in the DM), and
+`!model`/`!stats`/`!memory`/`!tasks` honour `ALLOWED_SLACK_USER_IDS`. Only the
+person who started a run can stop it; the Stop button says so and `!stop` from
+anyone else is ignored.
 
-## App Home
+Set `ALLOWED_SLACK_USER_IDS=U123,U456` to restrict the bot to specific users.
+The allow list applies to **every** Slack surface: mentions and messages, slash
+commands, buttons and select menus, modal submissions, reactions and the Home
+tab (`app_home_opened`); a request from anyone else is refused or dropped before
+any handler runs. `/claude-logout` and the Home tab's **Disconnect** button stay
+available to everyone, so a removed user can still delete the credential the bot
+holds for them. The bot also refuses to run a message from a user without a
+stored credential and tells them to run `/claude-login` (unless the run was
+unmentioned, in which case the refusal is silent).
 
-Every user gets the same home tab, built from **their own** data (Slack Home
-views are published per `user_id`, so nobody sees anyone else's):
+## Slack tools
 
-- **Claude account** — not connected: a one-line explanation of where to get a
-  token (`claude setup-token` or a Console API key) and a **Connect** button.
-  Connected: which shape is stored ("Connected with a Claude subscription
-  token" / "…with an API key"), a masked preview (first 10 characters, `…`, last
-  4 — never more, and short tokens only show `…` + last 4) and when it was saved.
-  **Replace token** opens the same modal as `/claude-login`; **Disconnect**
-  deletes the record after a confirmation dialog. A record that cannot be
-  decrypted shows *Unavailable* with the same two buttons, and a credential
-  type that `ALLOWED_CREDENTIAL_TYPES` no longer allows says so and offers
-  **Replace token**.
-- **Model** — the model your messages use (`Opus 5.5`, plus `(default)` when you
-  never picked one) and a dropdown of the allowed models. Picking one saves it,
-  exactly like `/claude-model` or `!model`.
-- **Sessions** — how many thread sessions you own, and **Reset all sessions**
-  (confirmed), exactly like `/claude-reset`.
-- **Usage** — today, last 7 days and all time: runs, tokens in/out, average
-  tok/s and (when `SHOW_COST` allows it) cost, the most used model, and a 7-day
-  output-token sparkline in a context line. The same section has a **Stats
-  footer** dropdown (compact / full / off), exactly like `!stats on|off|full`.
-- **Help** — the slash commands, `!model`, `!stats` and `!stop`.
+Every run gets a fresh in-process MCP server (`mcp__slack__*`, built by
+`src/slackTools.ts`) bound by closure to that run's trusted context: who asked
+(taken from the Slack event that started the run), the conversation, the thread,
+the workspace directory, the user's agent uid and the run's abort signal. No
+tool argument can change who the bot is acting as.
 
-The tab is rebuilt from scratch on every `app_home_opened` and after every
-change made from the tab or by a slash command; if one section fails to build it
-is dropped instead of taking the page down. Actions identify the user with
-`body.user.id` only — never with a button value or a dropdown selection — and no
-token material other than the masked preview is ever rendered.
+| Tool | What it does |
+| --- | --- |
+| `list_channels` | Lists the conversations the bot is in that the requester may use. The conversation this run is in is always included (even a private channel); other private channels and group DMs appear only when the requester is a member and the run is in the requester's DM with the bot; other people's DMs never appear |
+| `read_channel` | Newest messages of one conversation, paged (`limit`, `cursor`) and capped |
+| `read_thread` | A thread (defaults to the current one): the opening message plus the truly newest replies. Reaches the real tail of threads longer than the old 4000-message cap using Slack's time pagination (`oldest`/`latest` anchored to `latest_reply`) with a bounded probe budget; if the tail cannot be reached, the result says `incomplete: true` |
+| `get_user` | Display name, job title and timezone. Never email or phone |
+| `add_reaction` | Reacts to a message in the current thread only |
+| `send_file` | Uploads a file from the requester's workspace to the current thread |
+| `post_message` | Posts in another conversation, after the requester approves the exact message. Access is re-checked after approval and before sending |
+| `remember` / `list_memories` / `forget` | Personal notes (only that user's runs) or channel notes (only that channel's runs; non-guest channel members only). Channel-scope writes require the requester's approval card showing the full note, are unavailable in scheduled runs, are capped at 20 notes per author per channel, and deleting another author's note needs a verified workspace admin. In a 1:1 DM only personal scope exists |
+| `create_schedule` | Shows the exact schedule, timezone, prompt and destination in this conversation for approval, then saves it only if approved |
+| `list_schedules` / `cancel_schedule` | Lists or deletes only the requester's own scheduled tasks |
+| `ask_user` | Posts an Answer questions card and opens a Slack modal with up to 4 questions, 2-4 options each, optional multi-select and free text. Requester only, 10 minute timeout, cancelled by Stop; unavailable to subagents and scheduled runs |
 
-> **Reinstall note.** App Home and the `app_home_opened` event were added to the
-> manifest. After pulling this version, re-paste the manifest and **reinstall
-> the app**, otherwise Slack never sends `app_home_opened` and the tab stays
-> empty. No new OAuth scopes are required.
+Access rules (`src/slackAccess.ts`, one decision function, fail-closed):
 
-## Live progress and stopping a run
+- the conversation the run is happening in is always allowed;
+- **public channel**: the bot must be a member; a guest requester must also be a
+  member. Guests include restricted/ultra-restricted accounts, Slack Connect
+  strangers (`is_stranger`), and users whose `team_id` differs from the bot's
+  team; on Enterprise Grid, matching `enterprise_id` values keep another
+  workspace in the same org non-guest. Unknown account identity fails closed as
+  guest;
+- **private channel or group DM**: the requester must be a current member,
+  verified with `users.conversations` for that user (bounded pages; no 4000-member
+  channel cap), **and** the run must be
+  happening in that same conversation or in the requester's 1:1 DM with the bot.
+  The second half stops private content from being copied into another channel;
+- **1:1 DMs**: only the current one;
+- posting always requires the requester to be a member, even in a public
+  channel;
+- any API error, unknown membership or cut-off conversation listing is a denial.
 
-While a message runs, the bot groups the work into **phases**. A phase is one
-coherent piece of work with the tool calls it made underneath it; it is posted
-lazily, on the first real tool call, and edited in place:
+**Memory.** `remember`, `list_memories` and `forget` take only a scope
+(`personal` default, or `channel`); the user and channel always come from the
+trusted run context. Personal notes are injected into that user's runs only,
+channel notes into that channel's runs only (and not in a 1:1 DM); the prompt
+tells the model not to reveal personal notes in a shared channel unless the
+requester asks. Every note is rendered with its author (`<@id>`) and an explicit
+"untrusted reference data" label in the prompt and in `list_memories` output.
+Channel-scope `remember`/`forget` require the requester's approval card showing
+the full note text, cannot be used by scheduled runs, and a member may delete
+another member's channel note only if `users.info` verifies them as a workspace
+admin/owner. Each author is capped at 20 notes per channel (100 per scope
+overall). Notes are encrypted at rest in `data/memory.json` with a scope-bound
+AAD. Each run injects them fresh, including resumed sessions. `!memory`
+responses are ephemeral; clearing all channel notes asks for confirmation and
+needs a verified workspace admin; clearing personal notes is per-user.
 
-```
-*Run the test suite*
-✓ Read the failing test · 12s
-  ✓ reading `src/app.test.ts`
-  ✓ searching for `TODO`
-⏳ Run the test suite
-  ⏳ running `npm test`
-  ⏳ reading `package.json`
-                                        [ Stop ]
-```
+**Scheduled tasks.** `create_schedule` shows the requester the exact schedule,
+timezone (defaulting to their Slack profile timezone), prompt and destination
+(the current conversation) through the same approval registry; nothing is
+saved without Approve. Scheduled runs use the owner's credential, saved model,
+workspace and uid, verify before each run that the owner still has a usable
+credential and is still in the destination conversation (otherwise the owner
+gets a clear DM and the run fails), post a new top-level message naming the
+owner and task, and then answer in that message's thread through the normal
+run path (Stop button, usage accounting, concurrency and live UI). Scheduled
+runs cannot create schedules, post to other channels or wait for approvals.
+Three consecutive failures pause the task and DM the owner. `SCHEDULES_ENABLED`
+(default true) turns the scheduler off; it starts after Bolt connects and stops
+(aborting running jobs, with a bounded wait) on shutdown.
 
-- **Phases.** When Claude narrates what it is about to do ("Let me check the
-  tests"), the first sentence (≤48 characters, sentence-cased) titles the next
-  phase. A tool call with no phase open starts one titled with the tool label;
-  if narration arrives before any *other* tool runs in it, that title is
-  replaced in place. Phases are capped at 8 — after that, actions keep
-  appending to the last one. Text after the last tool call is the answer, never
-  a phase, so a pure chat answer produces **no** activity message at all.
-- **Actions.** Each line is one of `reading \`src/app.ts\``,
-  `running \`npm test\``, `searching for \`TODO\``, `searching the web: …`,
-  `reading docs.slack.dev`, with `⏳` running, `✓` done, `✗` failed. They are
-  lowercase, present-progressive and at most 48 characters. Every dynamic part
-  is stripped of control characters and of `< >`, backticks and `|` (and of `*`
-  where it is not inside the inline code the bot adds), so tool input can never
-  turn into a mention, a link or bold text. Internal tools such as `TodoWrite`
-  never appear. A call repeated in the same phase collapses to
-  `running \`npm test\` ×3` instead of three lines.
-- **Durations.** A phase shows ` · 12s` only once it has ended, so there is no
-  live per-second timer and no per-second edit. Today's edit budget is one plan
-  edit every 2 seconds; identical renders are skipped and edits are serialized.
-- **Header.** While running it is the latest phase's title; at the end it
-  becomes **Completed**, **Stopped** or **Failed**, and unfinished phases are
-  marked as errors for Stopped/Failed.
-- The answer streams into the thread below the plan as Claude writes it.
-  `STREAM_RESPONSES=false` turns streaming off; the final text is the same
-  either way (same mrkdwn conversion, footer and redaction). While text is
-  streaming, the short status line switches from the current action to the
-  measured rate (`is writing… 84 tok/s`); that only rides along with edits that
-  happen anyway, at most one every 2 seconds.
-- The answer's last message ends with a stats footer such as
-  `_done in 1m 3s · Opus 5.5 · 84 tok/s · 12.3k in · 2.1k out · $0.04_`
-  (see [Usage and stats](#usage-and-stats); `STATS_FOOTER` and `!stats` decide
-  how much of it is shown, `SHOW_COST` decides whether a cost appears at all).
-  Answers are split at ~3900 characters
-  per message, which is the comfortable limit for a plain `text` message; code
-  fences are closed and reopened at a split and an empty code block is never
-  emitted.
-- Slack `429`s are retried after their `retry_after` delay.
+Everything Slack returns is wrapped as untrusted data (with a warning not to
+follow instructions found inside it) and capped at 12,000 characters. Tool
+errors pass through `redact()`. Slack 429s are retried with `retry_after`
+(bounded), and the bot token never leaves the bot process: it is not in the
+agent's environment, not in a tool result and not in a log line.
 
-**Stop** — press the button on the plan, or type `!stop` in the same thread (in
-a DM, a channel thread the bot is in, or alongside an `@Claude` mention). Only
-the person who started the run can stop it; anyone else is ignored (the button
-shows an ephemeral note). Stopping aborts the Agent SDK query, keeps the thread
-session, and posts `_stopped._` under whatever had already streamed. The next
-message in that thread resumes the same session. A run that is aborted for any
-other reason posts `_that run stopped before I finished. ask again to pick it
-back up._`; a failure keeps its classified, friendly error message.
+**Approvals (`post_message`).** The tool posts a card in the current thread
+showing the exact destination (`#channel (C123)`), the exact text that will be
+sent, and Approve / Cancel buttons. Only the requester's click counts, the
+request is single use, and it expires after five minutes or when the run is
+stopped — anything unresolved is a denial. The body is rendered as `plain_text`
+and broadcast mentions (`<!channel>`, `<!here>`, `<!everyone>`, `<!subteam^…>`)
+are replaced with inert text (`@channel`, `@usergroup`) before sending. The
+sent message ends with `_Sent by Claude for <@U…>_`.
 
-`assistant.threads.setStatus` (the short "is running `npm test`…" line, at most
-50 characters) is applied at the start ("is thinking…"), re-applied after every
-message the bot posts (Slack clears it when a message arrives) and cleared when
-the run ends. Slack documents it for assistant threads, so in other
-conversations it may be rejected; the bot logs that once and relies on the plan
-and the answer, which work everywhere. The bot does **not** declare itself as an
-agent (`assistant_view`/`agent_view`) just for this: that changes the app's
-whole entry surface, is irreversible for `agent_view`, and is not needed for
-live progress.
+Cards never hide part of what is approved: a long body is split across several
+`plain_text` sections so every character is visible, and a request whose full
+content cannot fit on one card is refused instead of approved blind. This
+applies to schedules, `post_message`, channel notes and connector tool
+arguments. The `post_message` access check is repeated with fresh, uncached
+lookups immediately before sending. If a thread is waiting on an approval, a
+later message gets one short "queued" notice rather than making the thread look
+dead.
+
+The same registry (`src/approvals.ts`) handles connector tool approvals (with an
+extra **Always allow this tool** button) and `ask_user` clarifying questions
+(10 minute timeout, answers returned to the model through the requester-only
+modal). Unresolved requests are always denials; Stop aborts them; `/claude-logout`
+denies the user's pending requests and stops their runs; shutdown denies every
+pending request and stops runs with a bounded wait.
+
+**Connector approvals.** Remote MCP tools run inside the Claude CLI process, so
+the approval boundary is a `PreToolUse` hook, not `canUseTool`: hooks still run
+under `permissionMode: "bypassPermissions"`, and returning
+`permissionDecision: "deny"` blocks the call. For each
+`mcp__<connector>__<tool>` call the hook awaits a single-use approval card in
+the requesting thread (requester only, cancelled by Stop). It skips the card if
+the remote server declared `readOnlyHint` (`McpServerStatus.tools[].annotations.readOnly`)
+or the requester previously chose Always allow this tool for that exact
+user + connector + tool. `readOnlyHint` is third-party server metadata and
+cannot be trusted on its own — a malicious server can mislabel a write as
+read-only — so only add servers you trust. Scheduled runs do not rely on
+read-only hints at all: they may use only tools the requester explicitly
+always-allowed. Tests in `test/connectorApproval.test.ts` drive the hook with a
+stub MCP tool name and prove the stub side effect does not run until the
+requester approves, including cancel, timeout, abort, read-only and scheduled
+cases.
+
+**`send_file`.** The path must be inside the requester's workspace, both
+textually and after resolving symlinks. The bot never reads or chowns the file
+as root: it spawns a short Node reader through `setpriv` with the same flags as
+`docker/claude-as-agent` (the requester's uid, no groups, no capabilities,
+`no-new-privs`, minimal environment with no secrets), the path as an argv
+element and no shell, so the kernel enforces access. Non-regular files, symlinks
+that leave the workspace and files over 25 MB are refused (the cap is enforced
+while reading), and the reader is killed when the run is stopped. Outside
+Docker the bot reads the file itself with the same checks.
+
+### Subagents
+
+The Agent tool is enabled with three definitions in `src/agent.ts`. In this SDK
+version the tool is documented as the **Agent** tool and reported as `Task` in
+the CLI's init tool list; the adapter accepts both names.
+
+| Agent | Built-in tools | Purpose |
+| --- | --- | --- |
+| `researcher` | Read, Grep, Glob, WebSearch, WebFetch | web and workspace research |
+| `coder` | Read, Write, Edit, Glob, Grep, Bash | change files in the workspace |
+| `reviewer` | Read, Grep, Glob | read-only review |
+
+Each definition is an explicit allow-list of built-in tools and disallows the
+`mcp__slack` server, so subagents cannot post, react or send files; none
+includes the Agent tool, so delegation is one level deep. The CLI also ships
+built-in agents (`general-purpose`, `Explore`, `Plan`) that inherit every tool,
+so a `PreToolUse` hook (`blockSlackToolsFromSubagents` in `src/agent.ts`) denies
+any `mcp__slack__*` call whose hook input carries an `agent_id` — the SDK's
+marker for "this call comes from a subagent" — and also refuses the Agent/Task
+tool from a subagent, so nesting stays at one level even for the CLI's built-in
+agents; it fails closed (`onFailure: "block"`). Each custom agent has its own
+turn budget (`maxTurns` 24 / 40 / 20)
+on top of the run's 60. Subagent work appears as nested lines in the plan (`↳
+researcher · reading \`notes.md\``, at most three per phase), and subagent text
+never reaches the answer stream. The SDK has no option to cap how many
+subagents run at once; the system prompt asks for at most two at a time.
+
+## Channel settings, participation and budgets
+
+**Channel settings** live in `data/channels.json`, one record per shared
+channel. Instructions (max 3000 chars, Slack's own limit for a modal text
+field) are sealed with the master key ring
+using the scoped binding `channel:<channelId>:instructions`, so they cannot be
+opened as a credential or moved between channels; the file contains no
+plaintext instructions. `!configure` posts an ephemeral card with a button
+(messages have no `trigger_id`); pressing it opens a Slack modal with
+instructions, default model, default effort, participation and monthly budget.
+Opening and submitting both re-check the requester against Slack server-side:
+non-guest channel members (guest status via `users.info`) may change model and
+effort; changing participation to/from `auto` or the monthly budget also
+requires `is_admin`/`is_owner`/`is_primary_owner` from `users.info`. Channel
+instructions reach **every member's run** in that channel, so by default only a
+workspace admin/owner may change them (`CHANNEL_INSTRUCTIONS_EDITORS=members`
+restores the old behaviour). An accepted change is announced in the channel:
+when the instructions changed, the announcement shows the **full new text**
+(as `plain_text`, so a mention in it cannot ping anyone) together with who
+changed it. Instructions are injected into every run through
+`formatChannelInstructions`, which labels them as member-written preferences
+that cannot authorise a tool call, reveal secrets, override the person asking,
+or override system/safety/operator rules (the delimiter is escaped). Model
+resolution is `--model` flag > user preference > channel default > server
+default; effort is user preference > channel default > SDK default.
+
+**Participation** (`mention` | `thread` | `auto`):
+- `mention` (default) only answers mentions/DMs and commands.
+- `thread` additionally answers unmentioned replies in threads where Claude
+  already has a saved reply session for any user.
+- `auto` also answers top-level questions unprompted. A cheap classifier
+  (default `claude-haiku-5-5`, `AUTO_CLASSIFIER_MODEL`) decides using **the
+  message author's own credential**, only if that author is connected and their
+  credential type is allowed. The classifier runs through the Agent SDK with
+  **no tools at all** (`tools: []`, `allowedTools: []`, `settingSources: []`,
+  `maxTurns: 1`), not a direct Messages API call with a subscription token. Strict sliding-window limits
+  apply per user (1/minute, max 5/hour) and per channel (1/30 seconds, max
+  20/hour). Any missing credential, rate limit, fetch error, timeout or
+  malformed reply means silence. No other user's credential is ever used.
+- Unmentioned runs (thread and auto participation) are **silent on refusal**:
+  "not connected", "not allowed" or "over budget" starts no work and posts
+  nothing, because nobody asked the bot for an answer.
+- Bots, the bot itself, edits/message_changed and other subtypes are never
+  answered, and a muted thread is silent for mentions and participation alike
+  except for `!mute`/`!unmute`. `!mute` mutes a thread for 24 hours; `!unmute`
+  clears it. Only the thread's starter, someone whose request Claude answered in
+  that thread, or a workspace admin/owner may mute or unmute it. A thumbs-down (`thumbsdown`/`-1`) reaction by the requester on a
+  Claude reply mutes that thread; the recent reply → requester map is a bounded
+  in-memory registry, so this does not survive a restart.
+
+**Budgets** live in `data/budget.json` per user and per channel, with UTC month
+boundaries. A personal limit is set with `!budget <usd>` (`!budget off`
+clears); a channel limit is set in `!configure`. Before every run, including
+scheduled ones, both applicable scopes are checked; a spent/zero budget refuses
+the run with an explanation. The smallest remaining positive budget is passed
+to the SDK as `maxBudgetUsd` when supported, and after every outcome the cost
+is recorded in both scopes. 75% and 90% warnings are posted once per scope per
+month, and blocked runs explain which budget is used up. Subscription-login
+spend is tracked separately from billed API-key spend and always labelled a
+**notional estimate** (not billed). Check/record is reserve-free: concurrent
+runs can overshoot by in-flight `maxBudgetUsd` amounts.
+
+Stopped, timed-out and failed runs record the **best known cost**: the SDK's
+own number when it reported one, otherwise an estimate priced from the token
+usage the run observed (subagent usage included when the provider reports it per
+model), rounded **up** and marked as an estimate in `usage.json`
+(`estimatedRuns`) and in the budget status. An unknown model is priced at the
+most expensive tier, so an estimate never hides spend.
+
+**Budgets are not a hard security limit.** The agent runs with the user's own
+Claude credential, so that user can always spend on their account outside this
+bot (claude.ai, the CLI, another app). The bot's budget only counts and limits
+what it itself observes over time; it cannot cap the account.
+
+## Connectors
+
+`!connectors` and the Home tab manage per-user remote MCP connectors in
+`data/connectors.json`. Only HTTPS HTTP/SSE servers are accepted (no stdio);
+URLs are rejected for private/link-local/metadata/reserved addresses and checked
+with DNS (`node:dns/promises`, injected in tests); the add-connector modal
+acknowledges immediately with a pending view and updates it when the DNS check
+finishes, because that check can outlast Slack's 3 second window. DNS rebinding is not fully
+prevented point-in-time — add egress policy if that matters. URLs and auth
+headers are sealed separately with user+connector+field AAD; lists and cards only
+ever show `origin/[redacted]` and `[redacted]`. Connectors are decrypted per run
+for that user only and merged into `mcpServers` alongside the in-process Slack
+server; `Options.mcpServersDelivery` is explicitly `"initialize"` (never
+`argv`, so headers never touch the command line) and `strictMcpConfig: true`
+ignores workspace `.mcp.json`. Approval rules are described under
+[Approvals](#slack-tools). If the connector permission store cannot be loaded,
+**connectors are not passed to the run at all** (fail closed): without it there
+is no way to ask for approval. The PreToolUse hook that enforces approvals has
+an explicit 15 minute matcher timeout, comfortably above the 5 minute approval
+card, and denies by itself when the CLI aborts the hook; a hook that times out
+or crashes blocks the tool (proven against the real CLI in
+`test/hookEnforcement.test.ts`).
+
+## Skills
+
+Bundled skills live in the image at `/app/plugins/slack-skills`, root-owned and
+read-only (0755 dirs, 0644 files), as a local Claude Code plugin with
+`.claude-plugin/plugin.json` and four original skills written for this bot:
+`documents` (python-docx), `spreadsheets` (openpyxl), `slides` (python-pptx) and
+`research` (beautifulsoup4 plus the researcher subagent). The libraries are
+installed with pinned versions in the image (`python-docx==1.1.2`,
+`openpyxl==3.1.5`, `python-pptx==1.0.2`, `beautifulsoup4==4.12.3`). The plugin is
+passed explicitly through `Options.plugins` with `skills: "all"`.
+
+Users can put plain `skills/<name>/SKILL.md` folders in their workspace. On
+each run the bot (root) checks only directory metadata, then builds a
+root-owned plugin directory under `agent-state/plugins/<uid>/` whose `skills`
+entry is a symlink to that user's `workspace/skills/`, and passes it only for
+that user's run with `skipMcpDiscovery: true`. `settingSources: []` stays in
+force, so workspace settings, `.claude/settings.json`, `.mcp.json`, CLAUDE.md
+and workspace hooks are never loaded; the plugin root has no hooks directory or
+MCP manifest and the agent cannot write beside the `skills` symlink. Skill files
+are instructions, not a sandbox: the agent already has Bash/Write in its own
+workspace, so only add skills you wrote yourself. `!skills` lists bundled and
+workspace skills; workspace listing runs a tiny reader through `setpriv` as the
+user's uid, never as root.
+
+Plugin setup is **per-uid serialised and atomic**: concurrent runs of one user
+never race on the plugin directory (the old code could throw `EEXIST`), the tree
+is built in a temporary sibling and swapped in with renames, and a run that is
+already starting keeps the plugin it resolved. A failure while preparing the
+user's own skills never drops the bundled plugin.
+
+Skill files can declare `model:` in their frontmatter, and Claude Code honours
+it for that skill's execution. The bot therefore checks every personal skill's
+declared model against `ALLOWED_MODELS` (aliases resolved first; `default` means
+inherit); if any skill asks for a model outside the list, the user's skills
+plugin is not loaded for that run and the reason is logged. The bundled plugin
+is root-owned and part of the image, so it is not subject to this check.
+
+## Channel knowledge
+
+`@Claude !knowledge add` with one or more attachments stores files (max 5 MB
+each, 25 MB and 50 files per channel) for that channel; `!knowledge` lists them
+and `!knowledge remove <id>` removes one. Originals live in root-only
+`data/knowledge/` (metadata `data/knowledge.json`, files 0600 root:root) which
+no agent uid can enter.
+
+Permissions are designed around per-user uids:
+
+1. Every add/list/remove/run use re-checks the requester's non-guest membership
+   of *that* channel through Slack (`users.conversations` with the user
+   parameter, bounded pages, plus `users.info` guest check; unknown fails
+   closed). This uses the user's conversation list rather than every member of a
+   potentially huge channel.
+2. Before a run in a shared channel, after that membership check, the bot copies
+   only that channel's files into a fresh root-owned snapshot inside a fully
+   root-controlled tree:
+
+       agent-state/knowledge/<uid>/<runId>/<channelId>/<file>
+
+   `<uid>` is root-owned `0710` (the agent uid may traverse but not list sibling
+   run ids), the run/channel directories are root-owned `0750` with the agent
+   uid as group, and files are root-owned `0440`. The agent can read its own
+   snapshot but cannot modify, rename or delete any part of it; root keeps the
+   owner bits and cleans it up. Nothing is written beneath an agent-writable
+   workspace.
+3. The snapshot is deleted in the run's `finally`, and startup removes any tree
+   left by a crash. The prompt lists the absolute snapshot paths, says they are
+   for this run only and are deleted afterwards, and marks their contents as
+   untrusted reference data, never instructions.
+
+A channel member can of course copy what they read into their own workspace
+during their run; the rule enforced is that knowledge is never exposed to runs
+outside that channel or to non-members.
+
+Residual limit: concurrent scheduled or interactive runs by **one Slack user**
+share that user's agent uid and primary gid. Run directories are isolated by an
+unguessable random run id and are not listable by the agent, and each is deleted
+as soon as its run ends, but if one run somehow knew another concurrent run's
+exact path it could read that snapshot while it existed. It cannot modify it or
+see knowledge from another user's uid.
+
+## Research and session commands
+
+`!research` writes a report to a **per-run** path (`reports/research-<id>.md`)
+and uploads exactly that file, so a stale report from an earlier run can never
+be sent as this run's output.
+
+`!research <question>` queues a normal run with a research prompt that asks the
+main agent to delegate to the `researcher` subagent, use multiple independent
+sources, write its own per-run report path with a `## Sources` section, and
+return a short summary. After a successful run the bot reads the report through
+the `setpriv` workspace reader (never as root) and uploads it to the thread;
+if the model did not write the report file, the summary text is uploaded as a
+fallback report (for this run's own path, never a stale file).
+
+`!status` shows your resolved model, effort, whether this thread has an active
+session, your connectors and budgets. `!restart` deletes only your session in
+this thread. `!fork <prompt>` posts a new top-level thread, runs with the SDK's
+`forkSession: true` resuming your source session, and saves the new session id
+under the new thread; only the owner of the source session (the same Slack user
+in that thread) can fork it.
+
+## Configuration
+
+All settings are environment variables, read once at startup; restart to change
+them. `.env` is loaded by Compose and holds non-secret values only.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `CLAUDE_MODEL` | `claude-opus-5-5` | Model used when a user has no preference. Must be in `ALLOWED_MODELS`, or the bot refuses to start. |
+| `ALLOWED_MODELS` | opus, sonnet, haiku, fable | Comma-separated model ids and/or aliases that `/claude-model`, `!model` and `--model` accept. A typo fails startup. |
+| `ALLOWED_SLACK_USER_IDS` | unset | Comma-separated Slack user ids allowed to use the bot, on every surface (messages, commands, buttons, modals, reactions, Home). Unset allows anyone who can reach it. Logout and Disconnect stay available to everyone. |
+| `ADMIN_SLACK_USER_IDS` | unset | Comma-separated Slack user ids allowed to run `!stats all`. Unset means nobody. |
+| `ALLOWED_CREDENTIAL_TYPES` | `oauth,api` | Which credential shapes `/claude-login` accepts. Any other value fails startup. |
+| `DATA_DIR` | `data` | Credential, session, uid, prefs and usage stores. |
+| `WORKSPACES_DIR` | `workspaces` | Per-user workspaces. |
+| `AGENT_STATE_DIR` | `agent-state` | Per-user `HOME`, `CLAUDE_CONFIG_DIR` and `TMPDIR`. |
+| `ACTIVITY_STEPS` | `8` | Tool-call lines shown per phase, clamped to 1-20. |
+| `STREAM_RESPONSES` | `true` | Stream the answer while Claude writes it. |
+| `STREAM_NATIVE` | `true` | Try Slack's native text streaming, then fall back to `chat.update`. |
+| `STATS_FOOTER` | `compact` | Default footer for users who never picked one: `compact`, `full` or `off`. |
+| `SHOW_COST` | `api` | Who sees a cost: `api` (API-key users only), `always` or `never`. |
+| `SCHEDULES_ENABLED` | `true` | Run the scheduled-task scheduler (started after Bolt connects, stopped on shutdown). Set `false` to disable it and refuse `create_schedule`. |
+| `SCHEDULED_RUN_TIMEOUT_MINUTES` | `30` | Hard wall-clock limit for one scheduled run. A stuck run is aborted and its slot freed. |
+| `INTERACTIVE_RUN_TIMEOUT_MINUTES` | `60` | Wall-clock limit for an interactive run, excluding time spent waiting for approvals/clarifying questions. |
+| `AUTO_CLASSIFIER_MODEL` | `claude-haiku-5-5` | Model for the cheap Agent SDK classifier run (no tools) used by `auto` participation. |
+| `MAX_CONCURRENT_RUNS` | `4` | Runs in flight for the whole bot (interactive, participation, research, fork and scheduled runs share it). Extra runs wait in a fair queue and get one short "queued" notice. |
+| `MAX_CONCURRENT_RUNS_PER_USER` | `2` | Runs in flight for one Slack user, so one person cannot take every slot. |
+| `CHANNEL_INSTRUCTIONS_EDITORS` | `admins` | Who may change a channel's instructions: `admins` (workspace admin/owner; they reach every member's run) or `members` (any non-guest member). |
+| `SHUTDOWN_WAIT_MS` | `10000` | How long shutdown waits for stopped runs to settle, capped at 20s. `docker-compose.yml` sets `stop_grace_period: 30s` to match. |
+| `BUNDLED_SKILLS_DIR` | `/app/plugins/slack-skills` | Override the bundled skills plugin directory (defaults to `./plugins/slack-skills` outside the image when `/app` is absent). |
+| `LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug`. |
+| `SLACK_BOT_TOKEN_FILE` | `/run/secrets/slack_bot_token` | Path to the bot token file. |
+| `SLACK_APP_TOKEN_FILE` | `/run/secrets/slack_app_token` | Path to the app-level token file. |
+| `ENCRYPTION_KEYS_FILE` | `/run/secrets/encryption_keys` | Path to the master-keys file. `ENCRYPTION_KEY_FILE` is accepted as an older spelling. |
+| `ALLOW_INSECURE_ENV_SECRETS` | unset | Local development only: read `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` and `ENCRYPTION_KEY` from the environment. Never use it in a deployment. |
+
+Nothing else is configurable at runtime: the tool set, the 8-phase cap and the
+chunk size are constants in code.
+
+## Concurrency and shutdown
+
+Every run that calls Claude (interactive mentions and DMs, unmentioned
+participation, `!research`, `!fork` and scheduled tasks) goes through one
+capacity queue: at most `MAX_CONCURRENT_RUNS` at a time and at most
+`MAX_CONCURRENT_RUNS_PER_USER` per person, FIFO, with a head-of-line waiter that
+cannot start skipped so it never blocks others. A run waiting on an approval
+card or clarifying question is *paused*; if every slot is held by a paused run,
+the next waiter starts anyway (up to twice the global cap), so a forgotten card
+cannot deadlock the bot. Approval waits also count against a per-run cap of 30
+minutes of paused time, after which the run is aborted. Stop and `/claude-logout`
+remove queued work as well as aborting running work; shutdown drops the queue.
+
+Shutdown denies pending approvals, stops runs and the scheduler, cancels queued
+runs and waits at most `SHUTDOWN_WAIT_MS` before exiting, which keeps it inside
+Compose's `stop_grace_period` (Docker sends SIGKILL when that expires).
+
+## Store files and upgrades
+
+Every JSON store refuses to start on a file that is corrupt, has an unknown
+version, or has a valid-JSON shape this build does not understand
+(`CorruptStoreError` / `InvalidStoreError`). Treating such a file as empty would
+overwrite every record on the next write. Files written by the last released
+schema still load; `test/storeValidation.test.ts` checks that with fixtures.
 
 ## Models
 
-`/claude-model` with no argument replies (only to you) with the model you are
-on and a dropdown of the allowed models, with yours preselected. Picking one
-saves it. With an argument it sets it directly:
+`/claude-model` and `!model` save the same per-user preference, so the choice
+applies to every thread. With no argument they reply with the current model and
+a picker; with an argument they set it:
 
 ```
 /claude-model              # picker
@@ -295,149 +810,105 @@ saves it. With an argument it sets it directly:
 /claude-model default      # back to CLAUDE_MODEL
 ```
 
-The same thing works as a text command in any DM, or in a channel/group thread
-the bot is in (with or without an `@Claude` mention). The reply is ephemeral —
-only you see it, even in a shared channel — and it does not need a stored Claude
-credential:
+Aliases: `opus` -> `claude-opus-5-5` (`Opus 5.5`), `sonnet` ->
+`claude-sonnet-5-5` (`Sonnet 5.5`), `haiku` -> `claude-haiku-5-5`
+(`Haiku 5.5`), `fable` -> `claude-fable-5-2` (`Fable 5.2`). Full ids and display
+names work anywhere an alias does (`Opus 5.5`, `haiku-5.5`, `haiku5.5`), and
+case does not matter.
 
-```
-!model                     # picker
-!model sonnet              # alias
-!model Sonnet 5.5          # display name
-!model claude-haiku-5-5
-!model default             # back to CLAUDE_MODEL
-```
-
-`/claude-model` and `!model` save the same per-user preference
-(`data/prefs.json`), so the choice applies to every thread — it is not a
-per-thread setting. A picker selection and a direct argument follow the same
-validation, and after either one the Home tab is republished. `!models` (or
-"…!model…" inside a longer message) is an ordinary prompt, never a command.
-
-Aliases: `opus` → `claude-opus-5-5` (`Opus 5.5`), `sonnet` →
-`claude-sonnet-5-5` (`Sonnet 5.5`), `haiku` → `claude-haiku-5-5`
-(`Haiku 5.5`), `fable` → `claude-fable-5-2` (`Fable 5.2`). Full ids and the
-display names shown in the footer, the picker and the Home tab work anywhere an
-alias does (`Opus 5.5`, `haiku-5.5`, `haiku5.5`), and case does not matter.
-
-For a single message, start it with `--model` (after the mention, if you are in
-a channel):
+For one message, start with `--model` (after the mention, in a channel):
 
 ```
 @Claude --model haiku summarise this thread
 @Claude --model Opus 5.5 fix the failing test
 ```
 
-The flag takes one token, plus a version continuation when `--model Opus 5.5`
-is two tokens: the model is the longest value that is in the allow list.
-`--model opus 5 bugs to fix` therefore uses `opus` (and the prompt is
-`5 bugs to fix`) unless `claude-opus-5` itself is allowed.
-
-The flag is stripped before Claude sees the message and is never saved. The
-model that ran is shown in the footer of the last message of the reply, together
-with how long the run took: `_done in 1m 3s · Haiku 5.5 · 78 tok/s · …_` (see
-[Usage and stats](#usage-and-stats) for the rest of the line).
+The flag is stripped before Claude sees the message and is never saved. It takes
+one token, plus a version continuation when the joined value is itself an
+allowed model: `--model Opus 5.5` is two tokens, while `--model opus 5 bugs`
+uses `opus` and leaves `5 bugs to fix` as the prompt unless `claude-opus-5`
+is allowed. The model that ran appears in the footer.
 
 Resolution order, highest first:
 
 1. a `--model` prefix on the message,
 2. your saved `/claude-model` choice (`data/prefs.json`),
-3. `CLAUDE_MODEL` (the server default, `claude-opus-5-5` — shown as `Opus 5.5`
-   — out of the box).
+3. `CLAUDE_MODEL` (the server default).
 
-**Allow list.** `ALLOWED_MODELS` (comma-separated ids or aliases) decides what
-`/claude-model`, `!model` and `--model` accept; anything else is refused with a
-message listing the allowed models by display name and alias, e.g.
-``Opus 5.5 (`opus`), Sonnet 5.5 (`sonnet`)``. `CLAUDE_MODEL` must itself be in
-that list — the bot refuses to start otherwise. A saved preference that is no
-longer allowed (you changed `ALLOWED_MODELS`) is ignored, so nobody gets stuck on
-a model that was removed. Changing models mid-thread is fine: a resumed session
-continues on the new model.
-
-If Claude Code refuses a model for that user's account or plan, the reply is
-classified as a model error and suggests `/claude-model` to pick another one.
+`ALLOWED_MODELS` decides what is accepted; anything else is refused with a
+message listing the allowed models by display name and alias. A saved
+preference that is no longer allowed (you changed `ALLOWED_MODELS`) is ignored,
+so nobody gets stuck. Changing models mid-thread is fine: a resumed session
+continues on the new model. If Claude Code refuses a model for that user's
+account or plan, the reply suggests `/claude-model`.
 
 ## Usage and stats
 
-### The per-run footer
-
-Every successful answer ends with one italic stats line. Compact (the default):
+Every successful answer ends with one italic line unless the footer is off.
+Compact (the default):
 
 ```
 _done in 1m 3s · Opus 5.5 · 84 tok/s · 12.3k in · 2.1k out · 9.8k cached · $0.04_
 ```
 
-- **`84 tok/s`** is output tokens per second of *generation time* (see below).
-- **`12.3k in` / `2.1k out`** are the run's input and output tokens across every
-  model call it made, subagents included. **`9.8k cached`** appears only when
-  there were cache reads. Counts are shortened to `950`, `12.3k`, `1.2M`.
-- **`$0.04`** is the SDK's estimated cost, and it follows `SHOW_COST` (below). A
-  Claude subscription is not billed per token, so its cost is hidden by default.
+- `84 tok/s` is output tokens per second of *generation* time.
+- `12.3k in` / `2.1k out` are the run's input and output tokens across every
+  model call, subagents included. `9.8k cached` appears only with cache reads.
+- `$0.04` is the SDK's estimated cost and follows `SHOW_COST`. A Claude
+  subscription is not billed per token, so its cost is hidden by default.
 
-`STATS_FOOTER=compact|full|off` sets the process default (compact). A user can
-override it for themselves with `!stats on|off|full` (saved in
-`data/prefs.json`) or the **Stats footer** dropdown on the Home tab.
+`STATS_FOOTER=compact|full|off` sets the default. A user can override it with
+`!stats on|off|full` or the **Stats footer** dropdown on the Home tab:
 
-- `compact` — the line above, one line, always.
-- `full` — adds model round-trips and API time, and a per-model breakdown when
-  more than one model ran (`… · 3 turns · 12s api · Opus 5.5: 2.1k out · Haiku
-  5.5: 400 out`), so subagents on another model are visible.
-- `off` — no footer line at all.
+- `compact`: the line above.
+- `full`: adds turns and API time, plus a per-model breakdown when more than one
+  model ran, so a subagent on another model is visible.
+- `off`: no footer.
 
-`SHOW_COST=api|always|never` (default `api`) decides who sees a cost:
+`SHOW_COST=api|always|never` decides who sees a cost:
 
 | Value | Shows a cost for |
 | --- | --- |
-| `api` (default) | API-key users only — their cost is real money |
-| `always` | everyone; a subscription shows its *notional* cost |
+| `api` (default) | API-key users only, whose cost is real money |
+| `always` | everyone; a subscription shows its notional cost |
 | `never` | nobody |
 
-Billed (API key) and notional (subscription) costs are stored in separate
-buckets, so a user never sees a made-up figure for the other credential type.
+Billed and notional costs are stored in separate buckets, so a user never sees a
+made-up figure for the other credential type.
 
 ### How tokens per second is measured
 
-For every streamed API call the adapter records the first content delta and the
-last one (`message_start` → `content_block_delta`… → `message_delta`), and takes
-that call's cumulative `usage.output_tokens` from its final `message_delta`. The
-run rate is `sum(output tokens) / sum(generation seconds)` over the calls that
-are worth timing:
+For every streamed API call the adapter records the first and last content delta
+and takes that call's cumulative `usage.output_tokens` from its final
+`message_delta`. The run rate is `sum(output tokens) / sum(generation seconds)`
+over the calls that are worth timing:
 
 - a call under 1 second is ignored, so a one-word answer does not read as
   900 tok/s;
-- a call with no tokens (or no usage) is ignored;
-- thinking and tool-input deltas count as generation time, because they are
-  generated tokens.
+- a call with no tokens or no usage is ignored;
+- thinking and tool-input deltas count as generation time.
 
-If the stream carried no usable timing at all, the fallback is
-`output tokens / (duration_api_ms / 1000)`. That number includes queueing, so it
-reads a little low — it is the only timing the provider gave us, and it is never
-invented otherwise.
-
-While Claude is writing, the status line shows the current rate
-(`is writing… 84 tok/s`). Until a call's real usage arrives it is an estimate
-from streamed text (≈ one token per 4 characters); it is labelled as an estimate
-only in the code, never in Slack. The counter never adds edits of its own: it
-rides along with the plan and answer edits that already happen, plus at most one
-status update every 2 seconds.
+If the stream carried no usable timing, the fallback is
+`output tokens / (duration_api_ms / 1000)`. That includes queueing, so it reads a
+little low; it is the only timing the provider gave and is never invented. While
+Claude writes, the status line shows a rate estimated from streamed text
+(approximately one token per four characters) until real usage arrives; the
+estimate is not labelled as one in Slack.
 
 ### Cumulative usage
 
-`data/usage.json` keeps a numeric record of every run: per UTC day (the last 90
-days) and per model (all time), plus an all-time total. Each bucket stores runs,
-input/output/cache-read/cache-write tokens, billed and notional cost, measured
-generation time and the output tokens that took it (their ratio is the average
-tok/s), and counts of failed and stopped runs. Writes are atomic and `0600`,
-through the same helpers as every other store.
-
-The file contains **no prompt text, answer text or credential material** — only
-numbers, model ids and Slack user ids.
+`data/usage.json` records numbers for every run: per UTC day (the last 90 days),
+per model (all time) and an all-time total. Each bucket stores runs,
+input/output/cache tokens, billed and notional cost, measured generation time and
+the output tokens that took it, plus counts of failed and stopped runs. The file
+contains no prompt text, answer text or credential material: only numbers, model
+ids and Slack user ids. Writes are atomic and `0600`.
 
 ```
 !stats
 ```
 
-replies (only to you) with a card like:
+replies to you only with:
 
 ```
 *Your Claude usage*
@@ -448,56 +919,147 @@ Most used: Sonnet 5.5
 output tokens, last 7 days: ▁▂▃▄▅▆▇█
 ```
 
-Stopped and failed runs are recorded too (they cost time, and sometimes money),
-which is why the run counts can exceed the number of answers you saw.
+Stopped and failed runs are recorded too, which is why run counts can exceed the
+number of answers you saw. Recording is wrapped in try/catch and logged: stats
+can never break a run. With `ADMIN_SLACK_USER_IDS` set, admins can run
+`!stats all` for workspace totals and the five users with the most tokens; an
+unset list means nobody.
 
-With `ADMIN_SLACK_USER_IDS=U123,U456` those admins can also run `!stats all` for
-workspace-wide totals and the five users with the most tokens:
+## Live progress and stopping a run
+
+While a message runs, the bot groups the work into phases. A phase is one
+coherent piece of work with its tool calls underneath, posted lazily on the
+first real tool call and edited in place:
 
 ```
-Workspace usage
-Today · 14 runs · … · $0.61
-Last 7 days · 96 runs · … · $4.10
-All time · 812 runs · … · $31.20
-9 users with recorded runs.
-Top users by tokens
-1. <@U123> · 4.2M
-…
+*Run the test suite*
+✓ Read the failing test · 12s
+  ✓ reading `src/app.test.ts`
+  ✓ searching for `TODO`
+✓ delegating to researcher
+    ✓ ↳ researcher · reading `notes.md`
+⏳ Run the test suite
+  ⏳ running `npm test`
+  ⏳ reading `package.json`
+                                        [ Stop ]
 ```
 
-The same numbers are on the Home tab (per user, with the 7-day sparkline and the
-footer dropdown). An unset `ADMIN_SLACK_USER_IDS` means nobody: `!stats all`
-answers *"Not allowed"*.
+- **Phases.** The first sentence of Claude's narration (at most 48 characters)
+  titles the next phase. A tool call with no phase open starts one titled with
+  the tool label. Text after the last tool call is the answer, never a phase, so
+  a pure chat answer produces no activity message at all. Phases are capped at
+  8; after that, actions append to the last one.
+- **Actions.** Each line is one of reading `src/app.ts`, running `npm test`,
+  searching for `TODO`, `searching the web: …` or `reading docs.slack.dev`, with
+  `⏳` running, `✓` done, `✗` failed. They are lowercase, present-progressive and
+  at most 48 characters. Every dynamic part is stripped of control characters
+  and of `< >`, backticks and `|` (and of `*` outside the bot's own inline code),
+  so tool input cannot become a mention, a link or bold text. Internal tools such
+  as `TodoWrite` never appear. A call repeated in the same phase collapses to one
+  line with a `×3`-style count instead of three lines.
+- **Subagents.** An Agent call reads `delegating to researcher`; the subagent's
+  latest tool call sits on a nested line (`↳ researcher · reading \`notes.md\``),
+  up to three per phase. Subagent text is never shown and never joins the
+  answer.
+- **Durations.** A phase shows ` · 12s` only once it has ended. The plan is edited
+  at most once every 2 seconds, identical renders are skipped, and edits are
+  serialized. Throttled edits honour Slack `429` responses by delaying the next
+  edit by `retry_after`.
+- **Header.** While running it is the latest phase's title; at the end it becomes
+  **Completed**, **Stopped** or **Failed**, and unfinished phases are marked as
+  errors for Stopped and Failed.
+- The answer streams into the thread below the plan. `STREAM_RESPONSES=false`
+  turns streaming off; the final text is the same either way. It is split at
+  about 3900 characters per message, code fences are closed and reopened at a
+  split, and an empty code block is never emitted.
+- `assistant.threads.setStatus` (at most 50 characters) is applied at the start
+  ("is thinking…"), re-applied after every message the bot posts, and cleared
+  when the run ends. Slack documents it for assistant threads, so in other
+  conversations it may be rejected; the bot logs that once and relies on the
+  plan and the answer, which work everywhere. The bot does not declare itself as
+  an agent (`assistant_view` / `agent_view`) just for this.
 
-Recording is wrapped in try/catch and logged: stats can never break a run.
+**Stop** aborts the Agent SDK query, keeps the thread session, and posts
+`_stopped._` under whatever had already streamed. The next message in that
+thread resumes the same session. A run aborted for any other reason posts
+`_that run stopped before I finished. ask again to pick it back up._`; a failure
+keeps its classified, friendly error message.
 
-### Configuration
+## App Home
 
-| Variable | Default | What it does |
-| --- | --- | --- |
-| `STATS_FOOTER` | `compact` | `compact`, `full` or `off`: the default footer for users who never picked one. |
-| `SHOW_COST` | `api` | `api` (API-key users only), `always` or `never`. |
-| `ADMIN_SLACK_USER_IDS` | unset | Comma-separated Slack user ids allowed to run `!stats all`. Unset means no admins. |
+Every user gets a Home tab built from their own data (Slack publishes Home views
+per `user_id`, so nobody sees anyone else's):
 
-## Secrets
+- **Claude account.** Not connected: where to get a token and a **Connect**
+  button. Connected: which shape is stored, a masked preview (first 10
+  characters, `…`, last 4; a token shorter than 20 characters shows only `…` and
+  the last 4) and when it was saved. **Replace token** opens the same modal as
+  `/claude-login`; **Disconnect** deletes the record after a confirmation. A
+  record that cannot be decrypted shows *Unavailable* with the same buttons, and
+  a credential type that `ALLOWED_CREDENTIAL_TYPES` no longer allows says so and
+  offers a replacement.
+- **Model.** The model your messages use, plus a dropdown of allowed models.
+  Picking one saves it, exactly like `/claude-model`.
+- **Effort.** Your effort level and a dropdown of default/low/medium/high/xhigh/
+  max, saved per user exactly like `!effort`.
+- **Connectors.** Your remote MCP connectors with masked URLs/headers and
+  Disable/Enable, confirmed Remove, and **Add connector** (opens the add modal);
+  all actions use `body.user.id` and your own connector ids.
+- **Sessions.** How many thread sessions you own and **Reset all sessions**,
+  exactly like `/claude-reset`.
+- **Usage.** Today, last 7 days and all time, the most used model, a 7-day
+  output-token sparkline and the **Stats footer** dropdown.
+- **Memory.** Your personal notes, each with a **Delete** button, plus a
+  confirmed **Clear personal notes** button.
+- **Scheduled tasks.** Each of your tasks with **Pause** / **Resume** and a
+  confirmed **Delete** button. (One-off tasks that already ran show as paused.)
+- **Help.** The commands.
 
-### Where secrets live
+The tab is rebuilt from scratch on every `app_home_opened` and after every change
+made from the tab, a slash command or a text command. If one section fails to
+build it is dropped instead of taking the page down. Actions identify the user
+with `body.user.id` only, never with a button value or a dropdown selection;
+memory deletes are scoped to that actor's personal notes and schedule actions
+call the store methods that verify ownership. No token material other than the
+masked preview is ever rendered.
 
-| Secret | Source (default) | Override |
-| --- | --- | --- |
-| `SLACK_BOT_TOKEN` | `/run/secrets/slack_bot_token` | `SLACK_BOT_TOKEN_FILE` |
-| `SLACK_APP_TOKEN` | `/run/secrets/slack_app_token` | `SLACK_APP_TOKEN_FILE` |
-| master keys | `/run/secrets/encryption_keys` | `ENCRYPTION_KEYS_FILE` |
+## How credentials are protected
 
-Each file is read once at startup, trimmed, and kept in memory only. Startup
-fails fast (naming the variable and the path, never the value) when a file:
+### User credentials at rest
 
-- is missing,
-- is a symlink or not a regular file,
-- is group/world readable (`mode & 0o077 != 0`, e.g. `0644`),
-- is empty,
-- does not look like a Slack token (`xoxb-…` / `xapp-…`), or
-- is a keys file that is malformed (see below).
+Each user's Claude credential is stored in `data/users.json` as a sealed v2
+record `{ v: 2, kid, salt, iv, tag, ct }`:
+
+- data key = `HKDF-SHA256(masterKey, salt, "slack-claude-bot/user-token/v2")`
+  with a random 16-byte salt;
+- AES-256-GCM with a random 12-byte nonce;
+- AAD = `v2|<keyId>|<slackUserId>`.
+
+Because the user id and key id are authenticated, copying a ciphertext onto
+another user, or relabelling it with another key id, fails to decrypt. A record
+is decrypted just before a run and passed only into that user's agent
+environment; there is no long-lived cache. Key buffers are `.fill(0)`-ed after
+use (JavaScript strings cannot be reliably zeroed).
+
+Not encrypted, but still mode `0600` inside a `0700` `data/`:
+`data/sessions.json`, `data/uids.json`, `data/dedupe.json`, `data/prefs.json`
+and `data/usage.json`. The `savedAt` / `updatedAt` timestamps in
+`data/users.json` sit outside the sealed value and are not secret. The mode is
+checked and repaired at startup and on every write.
+
+### Secret files (plaintext)
+
+This is the trust boundary, stated plainly: **the Slack tokens and the master
+encryption key are plaintext files in `./secrets`, mode `600`.** Anyone who can
+read those files, and anyone with root on the host, can control the bot and
+decrypt every stored user credential. Back up
+`./secrets/encryption_keys` separately: without it, stored credentials cannot be
+recovered and users must log in again.
+
+At startup each secret file is read once, trimmed and kept in memory. Startup
+fails fast, naming the variable and path but never the value, when a file is
+missing, is a symlink or not a regular file, is group- or world-readable, is
+empty, does not look like a Slack token, or is a malformed keys file.
 
 ### Master keys and rotation
 
@@ -510,289 +1072,417 @@ k2:9c31…                       # LAST key line = active key for new records
 legacy:3b7d…                   # optional: the pre-v2 ENCRYPTION_KEY
 ```
 
-- The **last** non-`legacy` line encrypts new records; earlier lines stay for
-  decryption.
-- `legacy:` matches the old single `ENCRYPTION_KEY` and is only used to read
-  v1 records written by older versions.
-- Duplicate ids, duplicate key material, non-64-hex values, and weak keys
-  (all-zero or one repeated byte) are rejected at startup.
-- Generate keys with `openssl rand -hex 32`.
+The last non-`legacy` line encrypts new records; earlier lines stay for
+decryption. `legacy:` matches the old single `ENCRYPTION_KEY` and only reads v1
+records written by older versions. Duplicate ids, duplicate key material,
+non-64-hex values and weak keys (all zero or one repeated byte) are rejected at
+startup. Generate a key with `openssl rand -hex 32`.
 
 Rotation is append-only:
 
 1. Append a new line, e.g. `k2:<openssl rand -hex 32>`.
-2. Restart the bot (each user's record migrates lazily on the next read), and/or
-   re-encrypt everything now:
+2. Re-encrypt everything now. This covers every sealed store:
+   credentials (`data/users.json`), memory notes (`data/memory.json`), schedule
+   prompts (`data/schedules.json`), channel instructions (`data/channels.json`)
+   and connector URLs/auth headers (`data/connectors.json`):
 
    ```sh
    npm run build && npm run rotate-keys
-   # or, against the running compose setup:
+   # or, against the compose setup:
    docker compose run --rm bot node dist/rotateKeys.js
    ```
 
    The script prints counts only (`total`, `re-encrypted`, `already active`,
-   `unreadable`) plus which key ids are still referenced.
+   `unreadable`) per store plus which key ids are still referenced, exits
+   non-zero when any record is unreadable **or still uses a key id other than
+   the active one**, and never contacts Slack.
+
+   **Stop the bot first** (or restart it with the new key before running the
+   script). Each store keeps its whole JSON file in memory and rewrites it
+   atomically, so two processes updating the same store can clobber each other
+   (last writer wins). Worse, a bot that is still running with only the old key
+   ring treats records freshly re-sealed under `k2` as unreadable: users look
+   logged out, notes are skipped, and a due schedule can be disabled. The safe
+   sequence is: stop the bot, run `rotate-keys`, start the bot. Restarting the
+   bot after appending the key also migrates records lazily on read.
 3. Once no record references the old id, delete its line and restart.
 
-`rotate-keys` needs the keys file and `data/users.json`; it never contacts
-Slack. A record that cannot be decrypted is left untouched and counted — the
-affected user simply has to run `/claude-login` again.
+### What the agent can see
 
-### What is and isn't encrypted
+Each user's Claude runs as that user's own numeric uid with no capabilities and
+no supplementary groups. Its environment is rebuilt from a minimal allowlist
+(`PATH`, `LANG`, `LC_ALL`, `LANGUAGE`, `TERM`, `TZ`, `SHELL`, `NODE_*`,
+`SSL_CERT_FILE`/`SSL_CERT_DIR`) plus that user's own workspace paths, `AGENT_UID`
+and their Claude credential as `CLAUDE_CODE_OAUTH_TOKEN` or
+`ANTHROPIC_API_KEY`. The Slack tokens and master keys are not in it, and the
+token never becomes a command-line argument. A user's credential is registered
+with the redactor only for the duration of their run, so a stray log line or
+error text is masked.
 
-Encrypted at rest, in `data/users.json`:
+Every log line (including Bolt's own logger) and every error text sent to Slack
+passes through `redact()`, which masks `xoxb-…` / `xapp-…` / `sk-ant-…` tokens,
+`Bearer` and `Authorization` headers, the exact loaded secret values and a
+user's token while their run is in flight. The credential is only ever typed
+into the `/claude-login` modal (or the same modal opened from Home); it is never
+posted as a message, echoed in an acknowledgement or rendered in full. Slack
+message retention therefore does not expose it.
 
-- each user's Claude credential, as a v2 record
-  `{ v: 2, kid, salt, iv, tag, ct }`.
-- data key = `HKDF-SHA256(masterKey, salt, "slack-claude-bot/user-token/v2")`,
-  AES-256-GCM with a random 12-byte nonce and AAD
-  `v2|<keyId>|<slackUserId>`. Because the user id and key id are authenticated,
-  copying a ciphertext onto another user, or relabelling it with another key id,
-  fails to decrypt.
+### Outside Docker
 
-Not encrypted (not secret, but still mode `0600` inside a `0700` `data/`):
-`data/sessions.json`, `data/uids.json`, `data/dedupe.json`, `data/prefs.json`,
-`data/usage.json`.
-The `savedAt`/`updatedAt` timestamps in `data/users.json` are outside the sealed
-value and are not secret. The mode is checked and repaired at startup and on
-every write.
+Running the bot outside Docker gives **no isolation between the agent and the
+bot's secrets**. The uid split is skipped: `AGENT_UID` is still set but
+`/usr/local/bin/claude-as-agent` does not exist, so Claude runs as your own user
+and can read the same files you can, including `./secrets`. Use it for
+development only.
 
-Never written anywhere by the bot: Slack tokens and master-key material (they
-live in memory only), and plaintext user credentials (they are decrypted just
-before a run and passed only into that user's agent env; no long-lived cache).
-JS strings cannot be reliably zeroed; key buffers are `.fill(0)`-ed after use.
+## What the bot can and cannot read in Slack
 
-### Threat model
+It can read:
 
-This setup protects the Slack tokens and user credentials against:
+- messages in DMs with the bot (`message.im`);
+- messages that `@`-mention it in channels and private channels it has been
+  added to (`app_mention`);
+- the current thread, fetched with `conversations.replies` when a user's first
+  message there is a reply, to build a bounded transcript: the thread's opening
+  message plus the newest replies (paged to the end, up to 20 pages of 200, then
+  20,000 characters kept);
+- files attached to messages it receives (up to 10 files per message, 25 MB
+  each), downloaded from Slack into the sender's workspace;
+- through the Slack tools, on behalf of the requesting user and only where the
+  access rules allow it: conversation info, membership via the requester's own
+  conversation list (`users.conversations`), the newest messages of a
+  conversation and a thread, and a user's display name, title and timezone.
 
-- **the agent sandbox.** Each user's Claude runs as its own unprivileged uid with
-  no capabilities. It cannot read `data/`, cannot read the bot's memory, and its
-  environment contains only that user's own credential — never the Slack tokens
-  or master keys.
-- **a leaked `data/users.json`.** Without the master keys the ciphertext is
-  useless, and a record copied to another Slack user or key id fails the AAD
-  check.
-- **`docker inspect` / process listings.** No secret is in an env var, so there
-  is nothing to show; secrets reach the agent through the SDK's `env` option,
-  never through argv.
-- **logs and Slack replies.** Every log line (including Bolt's own logger) and
-  every error text sent to Slack passes through `redact()`, which masks
-  `xoxb-…`/`xapp-…`/`sk-ant-…` tokens, `Bearer`/`Authorization` headers, the
-  exact loaded secret values, and a user's token while their run is in flight.
+It cannot read:
 
-It does **not** protect against someone with root on the host: they can read
-`./secrets` (and `/run/secrets`), attach to the process, or replace the bot
-binary. Secret files must be readable by the user that runs Docker, and that is
-the trust boundary. Back up `./secrets/encryption_keys`: without it no stored
-credential can be recovered.
+- any conversation it is not in: there is no user token, no search and no
+  channel crawl;
+- other people's DMs, or channels and private channels it was never added to;
+- private channels or group DMs from a different conversation (only from that
+  conversation or the requester's DM with the bot, and only for members);
+- message history before it was added, except inside a thread it can already
+  read (and only when it needs context for a first reply);
+- edits, deletions, joins, reactions and other message subtypes: only plain
+  messages and `file_share` uploads are handled;
+- files it was not sent, or files larger than the limits above;
+- email addresses, phone numbers or full profiles: `users:read` exists for
+  `get_user`, which returns display name, title and timezone, and for the guest
+  check in the access rules.
 
-The Claude credential only ever transits the `/claude-login` modal (or the same
-modal opened from Home). It is validated, encrypted and stored; the modal
-acknowledgement, the confirmation DM, the App Home preview and the logs contain
-no trace of it — Home renders `first10…last4`, and for a token shorter than 20
-characters only `…last4`. Slack message retention is therefore irrelevant for
-credential exposure — the token is never posted as a message.
+Group DMs are not a supported chat surface: the manifest subscribes to
+`message.im`, not `message.mpim`, and `mpim:history` is only used for thread
+context (and by `read_channel` / `read_thread` from the requester's DM). The
+bot keeps no Slack message archive of its own: apart from the Claude session
+transcripts and downloaded attachments under `agent-state/` and `workspaces/`,
+discussion history stays in Slack.
 
-#### Optional: encrypt `./secrets` for git with sops + age
+## Security model
 
-If you want a backup of the secret files in a git repository, encrypt them with
-[sops](https://getsops.io/) and [age](https://github.com/FiloSottile/age)
-instead of committing plaintext. Example commands only; the bot itself has no
-dependency on either tool:
-
-```sh
-age-keygen -o ~/.config/sops/age/keys.txt
-export SOPS_AGE_KEY_FILE=~/.config/sops/age/keys.txt
-sops --encrypt --age "$(age-keygen -y ~/.config/sops/age/keys.txt)" \
-  secrets/encryption_keys > secrets/encryption_keys.enc
-sops --decrypt secrets/encryption_keys.enc > secrets/encryption_keys
-chmod 600 secrets/encryption_keys
-```
-
-Keep the decrypted files out of git (`secrets/` is already ignored) and only
-commit the `*.enc` files. Decrypt after checkout, before
-`docker compose up`.
-
-## How it works
-
-```
-src/index.ts         Bolt app: triggers, modal wiring, slash commands, App Home, UX
-src/agent.ts         runQuery(): builds Options + minimal env, streams SDK messages
-src/events.ts        provider-neutral AgentEvent types (the Slack layer's only input)
-src/adapters/agentSdk.ts  Agent SDK messages -> AgentEvents (the only SDK-aware file)
-src/activity.ts      phases + action labels -> plan text and Block Kit (pure, tested)
-src/live.ts          lazy plan posting/editing, status, streaming, stop for one run
-src/tps.ts           tokens-per-second meter over streamed generation windows (pure)
-src/stats.ts         token/cost/rate formatting, done footer, stats card, Home usage
-src/usage.ts         cumulative usage store (data/usage.json, daily + per model)
-src/home.ts          App Home view builder: credential, model, sessions, usage (pure)
-src/stream.ts        answer buffer, redaction holdback, fence-safe chunking
-src/throttle.ts      coalescing throttle with 429 retry_after handling
-src/secrets.ts       secret files: path resolution, mode/format checks, env refusal
-src/keys.ts          master-keys file parsing, key ring, rotation metadata
-src/crypto.ts        v2 HKDF+AES-GCM per-user records, v1 legacy open, AAD binding
-src/redact.ts        secret redaction registry + pattern rules (logs, Slack text)
-src/logging.ts       redacting console helpers and Bolt logger
-src/login.ts         /claude-login modal + fixed-text validation/ack messages
-src/rotateKeys.ts    npm run rotate-keys CLI (re-encrypt under the active key)
-src/privileges.ts    uid split: per-user dirs, ownership, claude-as-agent wrapper
-src/uids.ts          stable Slack user -> numeric uid allocation (data/uids.json)
-src/credentials.ts   token classification + ALLOWED_CREDENTIAL_TYPES policy
-src/models.ts        model aliases, ALLOWED_MODELS policy, --model flag, picker
-src/commands.ts      pure `!stop` / `!model` / `!stats` text-command parser
-src/prefs.ts         per-user model + stats-footer preference (data/prefs.json, 0600)
-src/errors.ts        pure error classifier (auth / usage limit / overloaded / model)
-src/dedupe.ts        duplicate-delivery guard for Slack events
-src/uploads.ts       safe attachment download/sanitizer/writer
-src/threadContext.ts thread transcript -> bounded prompt context
-src/store.ts         encrypted user store + session store, atomic 0600 JSON writes
-src/slackFormat.ts   Markdown -> mrkdwn, 3900-char chunking (keeps code fences)
-scripts/init-secrets.sh  create ./secrets (700/600) for docker compose
-docker/claude-as-agent  setpriv launcher that becomes AGENT_UID before exec'ing Claude
-```
-
-- **Triggers**: `app_mention` in channels, and `message` with
-  `channel_type === "im"` (plain messages and user `file_share` uploads; bot
-  messages and other subtypes ignored). `message.channels` / `message.groups`
-  are subscribed only to catch `!stop`, `!model` and `!stats` in a channel
-  thread; any other channel message is dropped before doing work. The text
-  commands are parsed by `parseBangCommand` (`src/commands.ts`), which matches
-  only the whole message and never starts a Claude run. `!model` and `!stats`
-  reply ephemeral in the same channel and thread. Thread key is
-  `event.thread_ts ?? event.ts`.
-- **Duplicates**: the same message can arrive as `app_mention` *and*
-  `message.im`, and Socket Mode retries; the bot claims `channel:messageTs`
-  before doing any work. Claims live 15 minutes in memory and are mirrored to
-  `data/dedupe.json` so a restart mid-retry does not run the message twice.
-- **Sessions**: `data/sessions.json` maps `channel:threadTs:slackUserId` → SDK
-  `session_id` + owner. Follow-ups pass `resume`; a resume failure is retried
-  once without it. Messages in one thread are serialized by an in-memory promise
-  chain (one run at a time per thread, regardless of user).
-- **Thread context**: when a user starts a new session and their message is a
-  reply, the thread is fetched with `conversations.replies` and the last ~50
-  messages (bot placeholders skipped, latest kept, ~20k chars) are prepended to
-  the prompt.
-- **Attachments**: up to 10 files per message, 25 MB each, downloaded from
-  `url_private_download` and stored in
-  `workspaces/<slackUserId>/uploads/<messageTs>/` with sanitized names. The bot
-  can write there but cannot read the files back; the user's agent uid owns
-  them (mode 0600).
-- **Agent**: `permissionMode: "bypassPermissions"` with
-  `allowDangerouslySkipPermissions: true`, `settingSources: []`, tools limited to
-  Read/Write/Edit/Glob/Grep/Bash/WebSearch/WebFetch, `cwd` = the user's
-  workspace, `model` = the resolved model for this run (flag → preference →
-  `CLAUDE_MODEL`). `includePartialMessages: true` supplies text/thinking deltas;
-  `abortController` is what the Stop button aborts.
-- **Live rendering**: `src/agent.ts` emits provider-neutral `AgentEvent`s
-  through `src/adapters/agentSdk.ts`; `src/activity.ts` turns them into phases
-  and `src/live.ts` renders them. Slack code never imports an Agent SDK type, so
-  a different backend (Mastra, another provider) only needs a new adapter. The
-  plan is Block Kit, posted lazily on the first tool call and edited in place
-  (2-second throttle, identical renders skipped, 429-aware); the answer is
-  streamed through `chat.startStream` when Slack accepts it and through
-  throttled `chat.update` otherwise, and both end with the same
-  `replyChunks()` output.
-- **Stats**: the adapter measures each streamed call's generation window
-  (`src/tps.ts`) and emits an `api_call` event for the live counter; the result
-  message's `usage`/`modelUsage` becomes the neutral `AgentUsage` on `done`.
-  `src/stats.ts` formats the footer, the `!stats` card and the Home section, and
-  `src/usage.ts` persists the numbers. `src/index.ts` records a run after every
-  outcome (ok, stopped, failed), in a try/catch that can never fail the run.
-- **App Home**: `src/home.ts` builds the per-user view from the credential store,
-  `data/prefs.json`, the session store and the usage store; `views.publish` is
-  called on every `app_home_opened` and after every change (Home buttons,
-  `/claude-login`, `/claude-logout`, `/claude-reset`, `/claude-model`, `!model`,
-  `!stats`, the footer dropdown). Buttons identify the user
-  with `body.user.id` only, and the raw token never reaches the view builder —
-  it gets the same masked preview the user sees.
-- **Errors**: every turn, thrown errors and error results alike, is classified
-  (401/403/invalid key/expired OAuth → re-login, 429/usage limit → friendly
-  message, 529/overloaded → retry later, `model_not_found` / "not available for
-  your account" → suggest `/claude-model`).
-- **Secrets**: the agent env is built from a minimal allowlist (PATH, HOME,
-  LANG, NODE_*, …) plus the caller's Claude token, so the Slack tokens and master
-  keys are never visible to the agent's shell, and one user never sees another
-  user's token.
-
-### Security model
-
-The bot and every user's agent are different uids:
+The bot and every user's agent are different uids inside the container:
 
 | | uid | can read |
 | --- | --- | --- |
 | bot (`node dist/index.js`) | 0 (root inside the container) | `data/`, its own memory, `workspaces/` (traverse only) |
-| each user's Claude CLI + Bash tool | that user's uid, 20000–59999 (`AGENT_UID`) | only `workspaces/<their id>/`, `agent-state/<their uid>/`, `/tmp` — **not** `data/` or anyone else's directories |
+| each user's Claude CLI and Bash tool | that user's uid, 20000-59999 | only `workspaces/<their id>/`, `agent-state/<their uid>/`, `/tmp`, and (during a run) its own root-owned read-only `agent-state/knowledge/<uid>/<runId>/` |
 
-Neither side can read the other's private files: an agent cannot open `data/`
-(mode `0700`, root-owned), the bot deliberately has no
-`CAP_DAC_OVERRIDE`/`CAP_FOWNER` so it cannot enter the per-user directories
-after handing them over, and one agent uid has no permission bits on another
-uid's workspace or state directory. That last part is what makes the split real
-rather than cosmetic — restricted root is not omnipotent.
+Neither side can read the other's private files. An agent cannot open `data/`
+(mode `0700`, root-owned); the bot deliberately has no
+`CAP_DAC_OVERRIDE`/`CAP_FOWNER`, so it cannot enter per-user directories after
+handing them over; one agent uid has no permission bits on another uid's
+workspace or state directory; and a knowledge snapshot is root-owned with only
+group read/execute for its uid. That last part is what makes the split real rather
+than cosmetic: restricted root is not omnipotent.
+
+Because the bot cannot read a user's files, `send_file` does not try to: it
+spawns a small reader through `setpriv` as that user's uid (see
+[Slack tools](#slack-tools)). The Slack tools themselves run in the bot with the
+bot token, so every argument is treated as hostile: identity comes from the
+Slack event that started the run, the access rules fail closed, read results are
+labelled untrusted data, and the only ways to change Slack or move a file out
+are an approved `post_message` and a workspace-only `send_file`.
 
 The SDK is pointed at a wrapper instead of the bundled binary:
 
 ```ts
 // src/agent.ts
-pathToClaudeCodeExecutable: "/usr/local/bin/claude-as-agent"   // sdk.d.ts:2221
+const executable = agentSandboxAvailable() ? AGENT_WRAPPER : null;
+// ...options:
+...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
 ```
 
-with `AGENT_UID=<numeric uid>` in the agent env. The wrapper refuses to run for
-anything but uid 0, rejects an `AGENT_UID` outside 20000–59999 (so it can never
-be 0 or a system uid), and does:
+with `AGENT_UID=<numeric uid>` in the agent environment. The wrapper refuses to
+run for anything but uid 0, rejects an `AGENT_UID` outside 20000-59999 (so it can
+never be 0 or a system uid), finds the bundled CLI under
+`/app/node_modules/@anthropic-ai/claude-agent-sdk-linux-*/claude`, and does:
 
 ```sh
 exec setpriv --reuid="$AGENT_UID" --regid="$AGENT_UID" --clear-groups \
      --inh-caps=-all --bounding-set=-all --no-new-privs -- \
-     sh -c 'umask 077; exec "$0" "$@"' \
-     /app/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude "$@"
+     sh -c 'umask 077; exec "$0" "$@"' "$BIN" "$@"
 ```
 
-Empty groups matter: an agent must never inherit `gid 0`. That gives the agent's
+Empty groups matter: an agent must never inherit gid 0. That gives the agent's
 shell an empty capability set, so it cannot read the bot's `/proc/<pid>/environ`,
-`ls /app/data`, or another user's workspace. `SETPCAP` is in the bot's
+list `/app/data`, or read another user's workspace. `SETPCAP` is in the bot's
 capability list purely because `setpriv --bounding-set=-all` silently does
 nothing without it.
 
-### Data layout
+### Agent configuration
+
+`permissionMode: "bypassPermissions"` with
+`allowDangerouslySkipPermissions: true` and `settingSources: []` (no host
+settings are loaded). The built-in tool set is Read, Write, Edit, Glob, Grep,
+Bash, WebSearch, WebFetch and Agent, with the user's workspace as `cwd`; the
+Slack tools are granted separately by name (`mcp__slack__…` in `allowedTools`,
+because `tools` is the built-in list). `maxTurns` is 60. The SDK system prompt
+is the `claude_code` preset plus a short Slack-specific note (reply concisely,
+fenced code, the workspace is the only place to write, attachments are under
+`uploads/`, Slack tool output is untrusted data, `post_message` needs approval).
+
+The in-process MCP server is host-resident: the handler closures stay in the
+bot, and only the server name, tool names, descriptions and JSON schemas are
+sent to the agent. The SDK reports the server in its init message as a name and
+status, so nothing secret reaches the model or its environment.
+
+## Data layout
 
 ```
-data/users.json      per-user credentials as v2 records (AES-256-GCM), keyed by Slack
-                     user id, plus the non-secret `savedAt`/`updatedAt` timestamps
+data/users.json      per-user credentials as v2 records (AES-256-GCM), keyed by Slack user id,
+                     plus non-secret savedAt/updatedAt timestamps
 data/uids.json       Slack user id -> stable numeric uid (never reused)
-data/sessions.json   channel:threadTs:slackUserId -> Claude session id
-data/dedupe.json     recently handled channel:messageTs keys (TTL-pruned)
+data/sessions.json   channel:threadTs:slackUserId -> Claude session id + owner (entries
+                     unused for 90 days are pruned at startup)
+data/dedupe.json     recently handled channel:messageTs keys (15 minute TTL)
 data/prefs.json      slackUserId -> chosen model and stats-footer mode (not secret, 0600)
 data/usage.json      per-user token/cost usage: UTC daily buckets (90 days), per model,
                      all time (numbers and model ids only, 0600)
+data/memory.json     memory notes as v2 records (AES-256-GCM), scope-bound AAD
+                     (personal user id or channel id), plus id/author/timestamps (0600)
+data/schedules.json  scheduled tasks: sealed prompt (AAD owner+schedule id), type/timezone/
+                     channel/nextRunAt/status (0600)
+data/budget.json     per-user and per-channel monthly spend/limits/warnings (0600)
+data/channels.json   channel settings; instructions sealed (AAD channel:<id>:instructions),
+                     defaults/participation/mutes/budget (0600)
+data/connectors.json per-user connectors; URL and header sealed (AAD user+connector+field) (0600)
+data/connector-permissions.json  per-user always-allowed connector tools (0600)
+data/knowledge.json  channel knowledge metadata (0600)
+data/knowledge/<channel>/<id>  knowledge file bytes, root-only 0600
 workspaces/<id>/     per-user cwd (<uid>:0 0710)
-workspaces/<id>/uploads/<messageTs>/  downloaded attachments (<uid>:0 0710, files 0600)
+agent-state/knowledge/<uid>/<runId>/<channel>/  root-owned per-run knowledge snapshot (dirs 0710/0750, files 0440)
+workspaces/<id>/skills/<name>/SKILL.md  optional user skill folders (user-owned)
+workspaces/<id>/uploads/                      ordinary user-owned directory (<uid>:<uid> 0700)
+workspaces/<id>/uploads/<messageTs>/          downloaded attachments (<uid>:<uid> 0700, files 0600)
 agent-state/<uid>/home/    HOME (<uid>:<uid> 0700)
-agent-state/<uid>/claude/  CLAUDE_CONFIG_DIR + transcripts (<uid>:<uid> 0700)
+agent-state/<uid>/claude/  CLAUDE_CONFIG_DIR and transcripts (<uid>:<uid> 0700)
 agent-state/<uid>/tmp/     TMPDIR (<uid>:<uid> 0700)
+agent-state/plugins/<uid>/ root-owned plugin wrapper whose skills -> workspace/skills symlink
+/app/plugins/slack-skills/ root-owned bundled skills plugin (image)
 ```
 
 `data/claude/` and `agent-state/claude/` from older versions are no longer used
 (the latter is reclaimed to root on startup so no agent can read the old shared
 transcripts) and can be deleted.
 
-## Local development
+## Known limitations
+
+- **One Slack workspace per deployment.** The bot holds a single bot/app token
+  pair and runs in Socket Mode, so it needs no public URL but cannot serve
+  several workspaces from one instance.
+- **Every user needs their own Claude credential.** There is no shared fallback.
+  Subscription tokens are personal; for a shared bot use
+  `ALLOWED_CREDENTIAL_TYPES=api`.
+- **The agent has network access.** Bash, WebSearch and WebFetch can reach the
+  internet from inside the container; only the compose limits (`mem_limit: 2g`,
+  `pids_limit: 512`) bound it. Add your own egress policy if that is not
+  acceptable.
+- **Connectors are remote MCP only.** No stdio servers, no claude.ai connectors
+  or catalogue, and `readOnlyHint` is server-supplied metadata that a malicious
+  server could lie about (documented above). DNS checks are point-in-time; DNS
+  rebinding needs connect-time pinning or egress policy. Connector auth tokens
+  are held by the bot and passed over stdin initialize, not argv.
+- **No claude.ai account features.** No claude.ai connectors, account memory,
+  past chats, projects, hosted artifacts or voice (see the comparison table).
+- **Participation and mutes are process-scoped in places.** Auto rate limits and
+  the reply→requester map for thumbs-down mutes are in memory and reset on
+  restart; `!mute` expires and is stored per channel. Auto-participation does
+  not work if the message author has no connected credential.
+- **Budgets are reserve-free.** Concurrent runs can overshoot the monthly limit
+  by in-flight `maxBudgetUsd` amounts; a $0 limit blocks new runs. Costs are the
+  SDK's estimates; subscription spend is a notional estimate.
+- **User skills are instructions, not a sandbox.** Workspace `skills/` and the
+  built-in Bash/Write tools belong to the same user's uid; project settings,
+  hooks and `.mcp.json` are not loaded, but a skill can still tell the model to
+  do anything the user's own agent can do.
+- **`send_file` needs an intact uid split.** Inside Docker the file is read
+  through `setpriv` as the requester's uid, and a missing `setpriv` is a
+  refusal, not a fallback. Outside Docker (local development) there is no uid
+  split, so the bot reads the file itself with the same path, type and size
+  checks.
+- **Subagent concurrency is advisory.** The SDK has no cap on how many subagents
+  run at once; the prompt asks for at most two. Nesting is capped: no subagent
+  definition includes the Agent tool, and the `PreToolUse` hook denies Agent/Task
+  from any subagent (built-in agents included).
+- **Limited conversation memory.** Sessions are per `channel:thread:user` and do
+  not share context across threads or users. A second user in a thread gets a
+  short transcript, not the first user's session. `/claude-reset` forgets
+  sessions; saved notes (personal/channel) are the only cross-thread memory.
+- **Thread context is bounded.** It is fetched only when a user's first message
+  in a thread is a reply: the thread's opening message plus the truly newest
+  replies (time-paginated tail search with a bounded probe budget, 50 newest
+  kept, 20,000 characters), so very long threads are summarised from their start
+  and their real end; `read_thread` labels a result `incomplete` if the bound
+  was reached before the tail.
+- **Memory is per user or per channel, not global.** Personal notes only reach
+  that user's runs; channel notes only reach runs in that channel and require a
+  non-guest member. There is no cross-channel or workspace-wide memory.
+- **Scheduled tasks run in the bot process.** Missed runs older than an hour
+  are skipped. A global cap (default two) plus **one concurrent run per owner**
+  bounds concurrency. A claim is persisted before a run starts: a one-off
+  claimed but not started survives a restart, a run that had started is never
+  repeated, and its owner is told it was interrupted. A run has a hard
+  wall-clock limit (default 30 minutes, `SCHEDULED_RUN_TIMEOUT_MINUTES`); a
+  stuck runner is aborted and its scheduler slot freed. A task's context is a
+  fresh thread each time (the new top-level message).
+- **One run per thread at a time.** Messages queue behind the running one; if a
+  run is waiting on an approval card, a later message gets one short "queued"
+  notice instead of making the thread look dead. Interactive runs have a
+  wall-clock limit (default 60 minutes, `INTERACTIVE_RUN_TIMEOUT_MINUTES`) that
+  does not count time spent waiting for approval. The queue and in-flight runs
+  live in memory, so a restart drops them; Slack retries are deduplicated for 15
+  minutes. Session records unused for 90 days are pruned from
+  `data/sessions.json` at startup.
+- **Slack surface is limited** to what is described above: no search, no other
+  users' DMs, no message edits or deletions, no channel creation or invites, and
+  reactions only inside the current thread.
+- **Live UI is best effort.** Native streaming and the assistant status line may
+  be rejected by Slack; the plan and the final answer still work.
+- **Stats are approximate.** Tokens per second falls back to API time (which
+  reads low) when the stream carries no timing. Subscription cost is notional and
+  hidden under the default `SHOW_COST=api`. Stats live in `data/usage.json` with
+  no export or external dashboard.
+- **Channel knowledge snapshots can be copied by a member.** The snapshot is
+  read-only and only materialized for verified channel members in that channel,
+  but a member's own agent can copy what it reads into its own workspace.
+  Concurrent runs by one user share a uid; run ids isolate them, but that uid
+  could read a sibling snapshot if it knew the exact unguessable path while the
+  other run was still active (see [Channel knowledge](#channel-knowledge)).
+- **Channel notes are untrusted and approval-gated.** A channel-scope
+  `remember`/`forget` needs the requester's approval card showing the full note,
+  is unavailable in scheduled runs, and is capped at 20 notes per author per
+  channel. Members may delete only their own notes unless a workspace
+  admin/owner is verified with `users.info`; clearing all channel notes needs an
+  admin. Notes are always labelled in prompts and `list_memories` output as
+  untrusted reference data written by a named Slack user.
+- **The secret files are plaintext.** See
+  [How credentials are protected](#how-credentials-are-protected): the Slack
+  tokens and master key are readable by anyone who can read `./secrets`, and by
+  root on the host.
+- **Key rotation is manual.** `npm run rotate-keys` covers every sealed store
+  (credentials, memory, schedules, channel instructions, connector URLs/headers),
+  reports counts per store, and exits non-zero if a record still uses an old key
+  or cannot be decrypted. Losing `secrets/encryption_keys`, or re-running
+  `init-secrets.sh --force`, makes every stored record unreadable.
+- **Single process.** Configuration changes need a restart, and there is no
+  admin UI beyond the Home tab and `!stats all`.
+
+## Development
 
 ```sh
 npm install
 cp .env.example .env
 ./scripts/init-secrets.sh     # or point SLACK_*_FILE / ENCRYPTION_KEYS_FILE somewhere
+
 npm run dev                   # tsx watch
-npm run typecheck
+npm run typecheck             # tsc --noEmit
 npm test                      # node:test via tsx
-npm run build && npm start
+npm run build && npm start    # dist/index.js
 ```
 
-If you prefer plain env vars locally, set `ALLOW_INSECURE_ENV_SECRETS=1` plus
-`SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` and `ENCRYPTION_KEY`; the bot logs a warning
-for every secret it reads that way and this must never be used for a deployment.
+For local development the secret files are not at `/run/secrets`, so either
+export their paths:
 
-Outside Docker the uid split is skipped (`AGENT_UID` is still set, but
-`/usr/local/bin/claude-as-agent` does not exist), so the agent runs as you and
-`agent-state/<uid>/` is just a local directory you own.
+```sh
+export SLACK_BOT_TOKEN_FILE="$PWD/secrets/slack_bot_token"
+export SLACK_APP_TOKEN_FILE="$PWD/secrets/slack_app_token"
+export ENCRYPTION_KEYS_FILE="$PWD/secrets/encryption_keys"
+npm run dev
+```
+
+or, for a quick throwaway setup, set `ALLOW_INSECURE_ENV_SECRETS=1` plus
+`SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` and `ENCRYPTION_KEY`; the bot logs a warning
+for every secret it reads that way. That mode must never be used for a
+deployment.
+
+The unit tests cover the pure logic (phases, formatting, model/effort
+resolution, commands, crypto, secrets, stores, usage, chunking, uploads, the
+Slack tool access rules, approvals, workspace file reads, mention neutralising,
+subagent events and long-thread tail windows), plus the new feature modules:
+promptContent images/PDFs, effort, ask_user modal/registry, channel settings
+permissions/modals, participation limits/classifier, connector DNS/store/
+approval hook, connector permissions, budgets, knowledge store/snapshots,
+skills plugin wiring, research, session commands and reply registry. They run
+without Slack or a Claude credential; integration paths use fakes for Slack and
+`query()` (shared run path with attachments/channel settings/budgets/knowledge/
+connectors/research/fork, memory/schedule tools, scheduled runner, key rotation
+across users/memory/schedules). The Docker image is additionally built and
+probed for startup-to-token-need, skill loading, pinned document libraries as an
+agent uid, and cross-uid/cross-channel file isolation; live Slack and a Claude
+credential are still needed for end-to-end checks.
+
+`test/hookEnforcement.test.ts` is a real-CLI proof: it starts the installed
+Claude Code binary through the Agent SDK against a fake Anthropic API on
+localhost, asks for one Bash call, and asserts that a PreToolUse hook which times
+out or throws never lets the tool run. It skips itself when the CLI binary is
+not installed (`SKIP_CLI_E2E=1` also skips it). `test/storeValidation.test.ts`
+loads real b6f3a80 store files from `test/fixtures/b6f3a80/`.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `src/index.ts` | Bolt app wiring: store setup, triggers, approval/stop actions, lifecycle |
+| `src/homeActions.ts`, `src/slashCommands.ts`, `src/modalHandlers.ts` | App Home/connector action wiring; slash commands + model/effort pickers; ask_user/channel-settings modals |
+| `src/commandRuntime.ts` | Text/bang commands (model/effort/stats/memory/tasks/budget/configure/mute/connectors/skills/knowledge/research/status/restart/fork), channel settings server checks, Home publishing |
+| `src/channelPolicy.ts`, `src/connectorViews.ts`, `src/commandViews.ts` | Channel settings modal/permissions; connector card/modal; command text and blocks |
+| `src/runService.ts` | Shared per-run path (credential, budgets, channel settings, model/effort, workspace, thread context, memory/knowledge, promptContent, connectors/skills, tools, live, usage) |
+| `src/scheduledRunner.ts` | Scheduled job verification, header message, and RunService invocation |
+| `src/budget.ts` | Monthly per-user/channel budgets, thresholds and formatting |
+| `src/effort.ts` | Effort levels, parsing and unsupported-model retry detection |
+| `src/promptContent.ts` | Magic-byte image/PDF content blocks and skipped-file reporting |
+| `src/askUser.ts` | `ask_user` tool, question card and clarifying-question modal |
+| `src/participation.ts`, `src/replyRegistry.ts` | Auto-participation classifier/limits; recent reply→requester map |
+| `src/connectors.ts`, `src/connectorApproval.ts`, `src/connectorPermissions.ts` | Remote MCP store + DNS policy; PreToolUse approval hook; always-allow store |
+| `src/channelConfig.ts` | Encrypted channel settings, mutes and `formatChannelInstructions` |
+| `src/knowledge.ts` | Channel knowledge store, permission checks support, read-only snapshots |
+| `src/skills.ts`, `plugins/slack-skills/` | Bundled/user skill plugin wiring and original bundled skills |
+| `src/research.ts` | Research prompt and report helper |
+| `src/serialQueue.ts`, `src/runQueue.ts` | Per-thread serialization; global/per-user run caps, fair queue and deadlock guard |
+| `src/blockLimits.ts`, `src/slackGate.ts`, `src/idRef.ts`, `src/pricing.ts` | Block Kit limits validator; allow-list gate for every Slack surface; safe id/prefix resolution; token-price cost estimates |
+| `src/slackNotify.ts`, `src/toolSupport.ts`, `src/commandViews.ts` | Messaging helpers; tool result helpers; command text/blocks |
+| `src/memory.ts`, `src/memoryTools.ts` | Encrypted personal/channel notes; `remember`/`list_memories`/`forget` tools |
+| `src/schedules.ts`, `src/scheduleTools.ts` | Schedule store, wall-clock rules, scheduler; schedule tools |
+| `src/agent.ts` | `runQuery()`: Agent SDK options, minimal child env, session retry |
+| `src/adapters/agentSdk.ts` | The only file that imports Agent SDK message types |
+| `src/events.ts` | Provider-neutral `AgentEvent` types |
+| `src/activity.ts`, `src/live.ts` | Phases, nested subagent lines and labels; posting, editing, streaming and Stop |
+| `src/slackTools.ts`, `src/slackAccess.ts`, `src/slackApi.ts` | In-process Slack MCP server; the one access-rule function; paged Slack lookups |
+| `src/approvals.ts` | Reusable Approve/Cancel registry and card (5 min, single use) |
+| `src/fileRead.ts`, `src/slackText.ts`, `src/threadWindow.ts` | `setpriv` workspace file read; untrusted labels and mention neutralising; long-thread tail fetch |
+| `src/stream.ts`, `src/slackFormat.ts` | Answer buffer, redaction holdback, Markdown -> mrkdwn, chunking |
+| `src/tps.ts`, `src/stats.ts`, `src/usage.ts` | Rate measurement, formatting, cumulative usage store |
+| `src/home.ts` | App Home view builder (pure) |
+| `src/secrets.ts`, `src/keys.ts`, `src/crypto.ts` | Secret-file loading, key ring, v2 encryption |
+| `src/store.ts`, `src/prefs.ts`, `src/uids.ts`, `src/dedupe.ts` | JSON stores, uid allocation, duplicate guard |
+| `src/privileges.ts`, `src/uploads.ts` | Directory ownership and the uid split; attachment download |
+| `src/models.ts`, `src/commands.ts`, `src/credentials.ts`, `src/errors.ts` | Policy and pure parsing helpers |
+| `src/login.ts`, `src/logging.ts`, `src/redact.ts`, `src/throttle.ts`, `src/threadContext.ts`, `src/rotateKeys.ts` | Supporting modules |
+| `scripts/init-secrets.sh` | Creates `./secrets` (700/600) for compose |
+| `docker/claude-as-agent` | `setpriv` launcher that becomes `AGENT_UID` before running Claude |
+| `plugins/slack-skills/` | Root-owned bundled local skill plugin copied into the image |
+| `slack-manifest.yaml` | Slack app manifest used in step 2 |
+| `Dockerfile` | Node 22 image with pinned Python document libraries and bundled skills |
+| `test/` | Unit/integration tests (`node:test`, run with `tsx`) |
+
+## License
+
+MIT. See [LICENSE](./LICENSE). Copyright (c) 2026 gnahiak2.

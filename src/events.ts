@@ -65,6 +65,16 @@ export type AgentEvent =
   | { type: "tool_end"; id: string; ok: boolean }
   | { type: "text_delta"; text: string }
   /**
+   * A subagent started. `id` is the Agent tool call that spawned it, which is
+   * also the `parentId` of every event the subagent produces.
+   */
+  | { type: "subagent_start"; id: string; agent: string; description: string }
+  /** A tool call made inside a subagent (`parentId` = its Agent tool call). */
+  | { type: "subagent_action"; parentId: string; id: string; name: string; input: unknown }
+  | { type: "subagent_action_end"; parentId: string; id: string; ok: boolean }
+  /** The subagent finished (`parentId` = its Agent tool call). */
+  | { type: "subagent_end"; parentId: string; ok: boolean }
+  /**
    * One streamed API call finished, with the generation window it was measured
    * over. Feeds the live tokens-per-second counter; the run totals arrive with
    * `done`.

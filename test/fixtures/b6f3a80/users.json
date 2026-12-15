@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "users": {
+    "U1": {
+      "sealed": "{\"v\":2,\"kid\":\"k1\",\"salt\":\"LXRXgTiLNwQIHXfN4UXeng==\",\"iv\":\"Q57O3MFQNbWbtyep\",\"tag\":\"zAKd/gtjnmjpCckaPGYRKg==\",\"ct\":\"W+vlar+1Ic3zvICy0TEm7sJclW6BaRTHHS0=\"}",
+      "updatedAt": "2026-12-13T10:00:00.000Z",
+      "savedAt": "2026-12-13T10:00:00.000Z"
+    }
+  }
+}

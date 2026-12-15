@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "users": {
+    "U1": {
+      "days": {
+        "2026-12-13": {
+          "runs": 2,
+          "inputTokens": 100,
+          "outputTokens": 20,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "costUsd": 0.02,
+          "notionalCostUsd": 0,
+          "generationMs": 100,
+          "timedOutputTokens": 20,
+          "errors": 0,
+          "stopped": 0
+        }
+      },
+      "models": {},
+      "allTime": {
+        "runs": 2,
+        "inputTokens": 100,
+        "outputTokens": 20,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "costUsd": 0.02,
+        "notionalCostUsd": 0,
+        "generationMs": 100,
+        "timedOutputTokens": 20,
+        "errors": 0,
+        "stopped": 0
+      }
+    }
+  }
+}

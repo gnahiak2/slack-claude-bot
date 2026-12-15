@@ -164,6 +164,36 @@ export class RunRegistry {
     return this.requestStop(run, userId);
   }
 
+  /** Stop every running job owned by `userId` (used by /claude-logout). */
+  stopAllForUser(userId: string): number {
+    let stopped = 0;
+    for (const run of [...this.byId.values()]) {
+      if (run.userId !== userId) continue;
+      if (this.forceStop(run)) stopped += 1;
+    }
+    return stopped;
+  }
+
+  /** Stop every running job (used on shutdown). */
+  stopAll(): number {
+    let stopped = 0;
+    for (const run of [...this.byId.values()]) {
+      if (this.forceStop(run)) stopped += 1;
+    }
+    return stopped;
+  }
+
+  private forceStop(run: ActiveRun): boolean {
+    if (run.stopped) {
+      run.controller.abort();
+      return false;
+    }
+    run.stopped = true;
+    run.onStop?.();
+    run.controller.abort();
+    return true;
+  }
+
   remove(run: ActiveRun): void {
     this.byId.delete(run.id);
     const key = threadKey(run.channel, run.threadTs);
@@ -323,6 +353,11 @@ export interface LiveRunDeps {
   registry: RunRegistry;
   status: StatusSetter;
   log: (message: string) => void;
+  /**
+   * A registry entry created before this LiveRun existed (so a run that is
+   * still preparing can be stopped). When absent, the constructor registers.
+   */
+  preparedRun?: ActiveRun;
 }
 
 export interface LiveRunFinish {
@@ -359,16 +394,20 @@ export class LiveRun {
   private nativeDisabled = false;
   private nativeTs: string | null = null;
   private nativeShown = "";
+  /** ts of a legacy update-backed final message. */
+  private answerTs: string | null = null;
 
   private updateTs: string[] = [];
   private updateStarted = false;
 
   constructor(private readonly deps: LiveRunDeps) {
-    this.run = deps.registry.create({
-      userId: deps.userId,
-      channel: deps.channel,
-      threadTs: deps.threadTs,
-    });
+    this.run =
+      deps.preparedRun ??
+      deps.registry.create({
+        userId: deps.userId,
+        channel: deps.channel,
+        threadTs: deps.threadTs,
+      });
     this.controller = this.run.controller;
     this.run.onStop = () => {
       this.stopRequested = true;
@@ -408,6 +447,21 @@ export class LiveRun {
   /** The raw answer text received so far (for a stopped run's partial reply). */
   get answerText(): string {
     return this.answer.text;
+  }
+
+  /** Slack ts values of the final answer messages posted in this thread. */
+  get answerMessageTs(): string[] {
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const ts of this.updateTs) {
+      if (ts && !seen.has(ts)) {
+        seen.add(ts);
+        result.push(ts);
+      }
+    }
+    if (this.nativeTs && !seen.has(this.nativeTs)) result.push(this.nativeTs);
+    if (this.answerTs && !seen.has(this.answerTs)) result.push(this.answerTs);
+    return result;
   }
 
   /**
@@ -758,7 +812,10 @@ export class LiveRun {
         thread_ts: this.deps.threadTs,
         text: chunk,
       });
-      if (response.ts) this.updateTs[index] = response.ts;
+      if (response.ts) {
+        this.updateTs[index] = response.ts;
+        if (!this.answerTs) this.answerTs = response.ts;
+      }
       posted = true;
     }
 

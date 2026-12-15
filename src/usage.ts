@@ -21,7 +21,9 @@
 import type { AgentUsage } from "./events.js";
 import {
   Mutex,
+  STORE_VERSION,
   isSafeSlackId,
+  loadStoreData,
   readJsonFile,
   writeJsonAtomic,
 } from "./store.js";
@@ -45,6 +47,12 @@ export interface UsageEntry {
    * rather than notional (a Claude subscription is not billed per token).
    */
   billed: boolean;
+  /**
+   * True when `usage.costUsd` is this bot's estimate (priced from observed
+   * tokens) rather than the provider's own number. Stopped, timed-out and
+   * failed runs often have no provider cost, and budgets still need a number.
+   */
+  costEstimated?: boolean;
 }
 
 export interface UsageTotals {
@@ -63,6 +71,8 @@ export interface UsageTotals {
   timedOutputTokens: number;
   errors: number;
   stopped: number;
+  /** Runs in this bucket whose cost was estimated rather than reported. */
+  estimatedRuns: number;
 }
 
 export type UsageRange = "today" | "week" | "all";
@@ -91,6 +101,7 @@ export function emptyTotals(): UsageTotals {
     timedOutputTokens: 0,
     errors: 0,
     stopped: 0,
+    estimatedRuns: 0,
   };
 }
 
@@ -110,6 +121,7 @@ export function addUsage(totals: UsageTotals, entry: UsageEntry): UsageTotals {
     timedOutputTokens: totals.timedOutputTokens + (usage?.timedOutputTokens ?? 0),
     errors: totals.errors + (entry.outcome === "failed" ? 1 : 0),
     stopped: totals.stopped + (entry.outcome === "stopped" ? 1 : 0),
+    estimatedRuns: totals.estimatedRuns + (entry.costEstimated === true ? 1 : 0),
   };
 }
 
@@ -127,6 +139,7 @@ export function mergeTotals(a: UsageTotals, b: UsageTotals): UsageTotals {
     timedOutputTokens: a.timedOutputTokens + b.timedOutputTokens,
     errors: a.errors + b.errors,
     stopped: a.stopped + b.stopped,
+    estimatedRuns: a.estimatedRuns + b.estimatedRuns,
   };
 }
 
@@ -137,6 +150,47 @@ export function usageDayKey(date: Date): string {
 
 function shiftDay(date: Date, days: number): Date {
   return new Date(date.getTime() + days * 86_400_000);
+}
+
+/** Fill in missing counters in a bucket written by an older build. */
+function normalizeTotals(value: unknown): UsageTotals {
+  const totals = emptyTotals();
+  if (typeof value !== "object" || value === null) return totals;
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(totals) as Array<keyof UsageTotals>) {
+    const number = record[key];
+    if (typeof number === "number" && Number.isFinite(number) && number >= 0) {
+      totals[key] = number;
+    }
+  }
+  return totals;
+}
+
+/**
+ * Normalise one user's record. Record-level damage is dropped rather than
+ * crashing the bot; the file envelope itself is validated before this runs.
+ */
+function normalizeRecord(value: unknown): UsageUserRecord {
+  const out = emptyUserRecord();
+  if (typeof value !== "object" || value === null) return out;
+  const record = value as Record<string, unknown>;
+
+  if (typeof record.days === "object" && record.days !== null) {
+    for (const [day, bucket] of Object.entries(record.days as Record<string, unknown>)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+      out.days[day] = normalizeTotals(bucket);
+    }
+  }
+  if (typeof record.models === "object" && record.models !== null) {
+    for (const [model, bucket] of Object.entries(
+      record.models as Record<string, unknown>,
+    )) {
+      if (model.length === 0 || model.length > 200) continue;
+      out.models[model] = normalizeTotals(bucket);
+    }
+  }
+  out.allTime = normalizeTotals(record.allTime);
+  return out;
 }
 
 function emptyUserRecord(): UsageUserRecord {
@@ -162,11 +216,15 @@ export class UsageStore {
   ) {}
 
   async init(): Promise<void> {
-    const parsed = await readJsonFile<UsageFile>(this.filePath);
-    if (parsed && parsed.version === 1 && parsed.users) {
-      this.users = parsed.users;
-    } else {
-      this.users = {};
+    const data = loadStoreData<UsageFile>(
+      this.filePath,
+      await readJsonFile<UsageFile>(this.filePath),
+      { version: STORE_VERSION, required: ["users"] },
+    );
+    this.users = {};
+    for (const [userId, record] of Object.entries(data.users ?? {})) {
+      if (!isSafeSlackId(userId)) continue;
+      this.users[userId] = normalizeRecord(record);
     }
   }
 

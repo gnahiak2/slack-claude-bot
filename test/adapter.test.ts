@@ -213,7 +213,7 @@ test("adapter: a new API message gets a fresh thinking indicator", () => {
   ]);
 });
 
-test("adapter: subagent traffic is ignored", () => {
+test("adapter: subagent traffic is nested, never a main-loop event", () => {
   const events: AgentEvent[] = [];
   const adapter = make(events);
 
@@ -229,7 +229,18 @@ test("adapter: subagent traffic is ignored", () => {
     user([{ type: "tool_result", tool_use_id: "sub-1", is_error: false }], "parent-tool"),
   );
 
-  assert.deepEqual(events, []);
+  // The Slack plan gets a nested line for the subagent; the answer stream and
+  // the main action list stay untouched (see test/subagents.test.ts).
+  assert.deepEqual(events, [
+    {
+      type: "subagent_action",
+      parentId: "parent-tool",
+      id: "sub-1",
+      name: "Grep",
+      input: { pattern: "x" },
+    },
+    { type: "subagent_action_end", parentId: "parent-tool", id: "sub-1", ok: true },
+  ]);
 });
 
 test("adapter: finish emits done with cost and session", () => {

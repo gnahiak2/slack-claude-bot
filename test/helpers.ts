@@ -11,3 +11,35 @@ export function hexKey(seed: number): string {
   }
   return bytes.toString("hex");
 }
+
+/**
+ * Wait until `predicate` is true, checking on a real timer.
+ *
+ * Tests used to poll with `setImmediate`, which only yields to the microtask
+ * queue: whether the awaited work had progressed depended on how many ticks
+ * happened to be queued, so a slow machine failed and a fast one passed. This
+ * helper is time-based and bounded: it waits up to `timeoutMs` for the
+ * condition and then fails with a label that says what never happened.
+ *
+ * Use it for anything that becomes true asynchronously (an approval card being
+ * posted, a queued run starting) instead of fixed sleeps.
+ */
+export async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  label: string,
+  options: { timeoutMs?: number; intervalMs?: number } = {},
+): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? 5_000;
+  const intervalMs = options.intervalMs ?? 5;
+  const deadline = Date.now() + timeoutMs;
+
+  for (;;) {
+    if (await predicate()) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`);
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, intervalMs);
+    });
+  }
+}

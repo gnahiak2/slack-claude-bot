@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "users": {
+    "U1": {
+      "model": "claude-opus-5-5",
+      "footer": "full",
+      "updatedAt": "2026-12-13T10:00:00.000Z"
+    }
+  }
+}

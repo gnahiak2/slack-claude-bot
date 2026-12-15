@@ -1,5 +1,5 @@
 import { promises as fs } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 
 import {
@@ -53,6 +53,8 @@ export interface SessionRecord {
   /** Slack user who owns this session (its transcript lives in their config dir). */
   ownerUserId: string;
   updatedAt: string;
+  /** Slack ts of the message that last used this session (for resumed context). */
+  lastTs?: string;
 }
 
 interface UsersFile {
@@ -117,23 +119,170 @@ export async function ensureFileMode(path: string, mode = 0o600): Promise<boolea
   return true;
 }
 
+/**
+ * A store file exists but is not valid JSON. The bot refuses to start rather
+ * than treat it as empty, because the next write would overwrite every record.
+ * `backupPath` is a 0600 copy kept for recovery; the original is left in place.
+ */
+export class CorruptStoreError extends Error {
+  constructor(
+    readonly filePath: string,
+    readonly backupPath: string | null,
+    cause?: unknown,
+  ) {
+    super(
+      `${filePath} is not valid JSON, so the bot will not start with it (starting empty would ` +
+        `overwrite every record on the next write). ` +
+        (backupPath
+          ? `A copy was kept at ${backupPath} and the original was left untouched. `
+          : `No backup copy could be made. `) +
+        `Restore a good copy of the file (or move it away on purpose to start empty), then restart.`,
+      cause === undefined ? undefined : { cause },
+    );
+    this.name = "CorruptStoreError";
+  }
+}
+
+/** The only schema version the current stores write and accept. */
+export const STORE_VERSION = 1;
+
+/**
+ * A store file parsed as JSON but whose shape or version is not one this build
+ * understands. Like a corrupt file, it must stop the bot: treating an unknown
+ * shape as "empty" would overwrite every record on the next write.
+ */
+export class InvalidStoreError extends Error {
+  constructor(
+    readonly filePath: string,
+    readonly detail: string,
+  ) {
+    super(
+      `${filePath} is valid JSON but ${detail}, so the bot will not start with it. ` +
+        `Treating an unrecognised file as empty would overwrite its records on the next write. ` +
+        `Restore a compatible file (or move this one away on purpose to start empty), then restart.`,
+    );
+    this.name = "InvalidStoreError";
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validate a parsed store file against the expected version and shape.
+ *
+ * Returns `{}` when the file does not exist yet (`parsed === null`). A file
+ * that is not a JSON object, has no version, has a different version, or lacks
+ * a required object-typed section throws `InvalidStoreError`.
+ *
+ * Unknown *entries* inside a known section are still handled per store (each
+ * one drops or normalises malformed records); this validates the file envelope
+ * so a file from a different build cannot be silently replaced.
+ */
+export function loadStoreData<T extends object>(
+  filePath: string,
+  parsed: unknown,
+  spec: {
+    version?: number;
+    /** Sections that must be present and must be JSON objects. */
+    required?: readonly string[];
+    /** Sections that may be absent but, when present, must be objects. */
+    objects?: readonly string[];
+  },
+): Partial<T> {
+  if (parsed === null) return {} as Partial<T>;
+  if (!isPlainObject(parsed)) {
+    throw new InvalidStoreError(filePath, "does not contain a JSON object");
+  }
+
+  const expected = spec.version ?? STORE_VERSION;
+  const version = parsed.version;
+  if (version === undefined) {
+    throw new InvalidStoreError(filePath, "has no version field");
+  }
+  if (typeof version !== "number" || !Number.isInteger(version)) {
+    throw new InvalidStoreError(filePath, `has a non-integer version (${String(version)})`);
+  }
+  if (version !== expected) {
+    throw new InvalidStoreError(
+      filePath,
+      `has version ${version}, but this build understands only version ${expected}`,
+    );
+  }
+
+  for (const key of spec.required ?? []) {
+    if (!isPlainObject(parsed[key])) {
+      throw new InvalidStoreError(filePath, `has no "${key}" object`);
+    }
+  }
+  for (const key of spec.objects ?? []) {
+    if (parsed[key] !== undefined && !isPlainObject(parsed[key])) {
+      throw new InvalidStoreError(filePath, `has a non-object "${key}" section`);
+    }
+  }
+
+  return parsed as Partial<T>;
+}
+
+/** Copy the unreadable bytes to `<path>.corrupt-<timestamp>` (0600, never overwritten). */async function keepCorruptCopy(path: string, raw: string): Promise<string | null> {
+  // A restart loop must not pile up identical copies: reuse one that matches.
+  try {
+    const prefix = `${basename(path)}.corrupt-`;
+    for (const name of await fs.readdir(dirname(path))) {
+      if (!name.startsWith(prefix)) continue;
+      const existing = join(dirname(path), name);
+      if ((await fs.readFile(existing, "utf8").catch(() => null)) === raw) return existing;
+    }
+  } catch {
+    // fall through and write a new copy
+  }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const copy = `${path}.corrupt-${stamp}${attempt === 0 ? "" : `-${attempt}`}`;
+    try {
+      const handle = await fs.open(copy, "wx", 0o600);
+      try {
+        await handle.writeFile(raw, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      return copy;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") continue;
+      return null;
+    }
+  }
+  return null;
+}
+
 export async function readJsonFile<T>(path: string): Promise<T | null> {
   // Enforce the 0600 rule before the contents (which may be credentials) are
   // read into memory.
   await ensureFileMode(path, 0o600);
 
+  let raw: string;
   try {
-    const raw = await fs.readFile(path, "utf8");
-    return JSON.parse(raw) as T;
+    raw = await fs.readFile(path, "utf8");
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return null;
-    // A truncated/corrupt store (e.g. killed mid-write on an old image) must
-    // not stop the bot: callers treat null as "start empty".
-    if (err instanceof SyntaxError) return null;
+    // ENOENT means "no store yet": start empty. Anything else is a real error.
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw err;
   }
+
+  try {
+    return JSON.parse(raw) as T;
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    // Never return null here: callers would start empty and the next write
+    // would destroy the records that are still in this file.
+    throw new CorruptStoreError(path, await keepCorruptCopy(path, raw), err);
+  }
 }
+
+
 
 /**
  * Write a file atomically: temp file in the same directory, fsync it, then
@@ -217,12 +366,12 @@ export class UserStore {
   }
 
   async init(): Promise<void> {
-    const parsed = await readJsonFile<UsersFile>(this.filePath);
-    if (parsed && parsed.version === 1 && parsed.users) {
-      this.users = parsed.users;
-    } else {
-      this.users = {};
-    }
+    const data = loadStoreData<UsersFile>(
+      this.filePath,
+      await readJsonFile<UsersFile>(this.filePath),
+      { required: ["users"] },
+    );
+    this.users = data.users ?? {};
   }
 
   /**
@@ -415,19 +564,24 @@ export class SessionStore {
   constructor(private readonly filePath: string) {}
 
   async init(): Promise<void> {
-    const parsed = await readJsonFile<SessionsFile>(this.filePath);
-    if (parsed && parsed.version === 1 && parsed.sessions) {
-      this.sessions = parsed.sessions;
-    } else {
-      this.sessions = {};
-    }
+    const data = loadStoreData<SessionsFile>(
+      this.filePath,
+      await readJsonFile<SessionsFile>(this.filePath),
+      { required: ["sessions"] },
+    );
+    this.sessions = data.sessions ?? {};
   }
 
   get(key: string): SessionRecord | null {
     return this.sessions[key] ?? null;
   }
 
-  async set(key: string, sessionId: string, ownerUserId: string): Promise<void> {
+  async set(
+    key: string,
+    sessionId: string,
+    ownerUserId: string,
+    lastTs?: string,
+  ): Promise<void> {
     await this.mutex.run(async () => {
       this.sessions = {
         ...this.sessions,
@@ -435,9 +589,24 @@ export class SessionStore {
           sessionId,
           ownerUserId,
           updatedAt: new Date().toISOString(),
+          ...(typeof lastTs === "string" && /^[0-9]{1,20}\.[0-9]{1,10}$/.test(lastTs)
+            ? { lastTs }
+            : {}),
         },
       };
       await this.persist();
+    });
+  }
+
+  /** Remove one session key (e.g. `!restart` in a thread). */
+  async delete(key: string): Promise<boolean> {
+    return this.mutex.run(async () => {
+      if (!Object.prototype.hasOwnProperty.call(this.sessions, key)) return false;
+      const next = { ...this.sessions };
+      delete next[key];
+      this.sessions = next;
+      await this.persist();
+      return true;
     });
   }
 
@@ -459,6 +628,43 @@ export class SessionStore {
       }
       return removed;
     });
+  }
+
+  /** Sessions unused for longer than this are pruned from sessions.json. */
+  static readonly MAX_UNUSED_MS = 90 * 24 * 60 * 60 * 1000;
+
+  /**
+   * Remove entries whose last use is older than `maxAgeMs` (default 90 days).
+   * A record with an unparsable timestamp is treated as stale and removed.
+   * Returns the number of removed entries.
+   */
+  async pruneUnused(
+    maxAgeMs: number = SessionStore.MAX_UNUSED_MS,
+    now: number = Date.now(),
+  ): Promise<number> {
+    return this.mutex.run(async () => {
+      const next: Record<string, SessionRecord> = {};
+      let removed = 0;
+      for (const [key, record] of Object.entries(this.sessions)) {
+        const updated = Date.parse(record.updatedAt);
+        if (!Number.isFinite(updated) || now - updated > maxAgeMs) {
+          removed += 1;
+        } else {
+          next[key] = record;
+        }
+      }
+      if (removed > 0) {
+        this.sessions = next;
+        await this.persist();
+      }
+      return removed;
+    });
+  }
+
+  /** True when any user has a saved session in this thread (participation). */
+  hasThread(channel: string, threadTs: string): boolean {
+    const prefix = `${channel}:${threadTs}:`;
+    return Object.keys(this.sessions).some((key) => key.startsWith(prefix));
   }
 
   /** How many thread sessions this user owns (App Home). */

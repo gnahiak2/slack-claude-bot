@@ -18,14 +18,18 @@
 
 import type { types } from "@slack/bolt";
 
+import type { ConnectorSummary } from "./connectors.js";
 import {
   type CredentialKind,
   type CredentialType,
   describeAllowedCredentialTypes,
   describeCredentialKind,
 } from "./credentials.js";
+import { EFFORT_LEVELS, effortDisplayName, type EffortLevel } from "./effort.js";
 import { modelDisplayName, modelSelectElement, type ModelPolicy } from "./models.js";
+import type { MemoryEntry } from "./memory.js";
 import { redact } from "./redact.js";
+import { describe, type Schedule } from "./schedules.js";
 import {
   usageBlocks,
   type FooterMode,
@@ -40,6 +44,16 @@ export const HOME_RESET_ACTION_ID = "claude_home_reset";
 export const HOME_MODEL_BLOCK_ID = "claude_home_model_block";
 export const HOME_STATS_SELECT_ACTION_ID = "claude_home_stats_select";
 export const HOME_STATS_BLOCK_ID = "claude_home_stats_block";
+export const HOME_MEMORY_DELETE_ACTION_ID = "claude_home_memory_delete";
+export const HOME_MEMORY_CLEAR_ACTION_ID = "claude_home_memory_clear";
+export const HOME_SCHEDULE_PAUSE_ACTION_ID = "claude_home_schedule_pause";
+export const HOME_SCHEDULE_RESUME_ACTION_ID = "claude_home_schedule_resume";
+export const HOME_SCHEDULE_DELETE_ACTION_ID = "claude_home_schedule_delete";
+export const HOME_EFFORT_SELECT_ACTION_ID = "claude_home_effort_select";
+export const HOME_EFFORT_BLOCK_ID = "claude_home_effort_block";
+export const HOME_CONNECTOR_ADD_ACTION_ID = "claude_home_connector_add";
+export const HOME_CONNECTOR_TOGGLE_ACTION_ID = "claude_home_connector_toggle";
+export const HOME_CONNECTOR_REMOVE_ACTION_ID = "claude_home_connector_remove";
 
 /** Tokens shorter than this only ever show `…last4`. */
 export const MASK_MIN_LENGTH = 20;
@@ -121,6 +135,14 @@ export interface HomeState {
   allowed: Set<CredentialType>;
   /** Usage stats. Omitted only when the caller has none to show. */
   usage?: HomeUsage;
+  /** Personal memory notes shown in the private Home tab. */
+  memory?: { personal: readonly MemoryEntry[]; unreadable?: number };
+  /** The requester's own scheduled tasks. */
+  schedules?: readonly Schedule[];
+  /** Effort preference (user's own; channel default shown by caller as default). */
+  effort?: { current: EffortLevel | null; usingDefault: boolean };
+  /** This user's connectors, with masked URLs/headers only. */
+  connectors?: readonly ConnectorSummary[];
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +211,100 @@ const RESET_CONFIRM = {
   confirm: "Reset",
   deny: "Cancel",
 } as const;
+
+const CLEAR_MEMORY_CONFIRM = {
+  title: "Clear personal notes?",
+  text: "This deletes every personal note you saved.",
+  confirm: "Clear",
+  deny: "Cancel",
+} as const;
+
+function memoryBlocks(state: HomeState): types.KnownBlock[] {
+  const memory = state.memory;
+  if (memory === undefined) return [];
+  const notes = memory.personal.slice(-10);
+  const blocks: types.KnownBlock[] = [
+    section(`*Memory*\n${memory.personal.length} personal note(s)`),
+  ];
+
+  for (const entry of notes) {
+    const text = redact(entry.text)
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .slice(0, 300);
+    blocks.push({
+      type: "section",
+      text: { type: "mrkdwn", text: `• ${text}` },
+      accessory: button({
+        actionId: HOME_MEMORY_DELETE_ACTION_ID,
+        text: "Delete",
+        style: "danger",
+        value: entry.id,
+      }),
+    });
+  }
+  if (memory.unreadable !== undefined && memory.unreadable > 0) {
+    blocks.push(context(`${memory.unreadable} note(s) could not be decrypted.`));
+  }
+  if (memory.personal.length === 0) {
+    blocks.push(context("No saved personal notes."));
+  }
+  blocks.push(
+    actions(
+      button({
+        actionId: HOME_MEMORY_CLEAR_ACTION_ID,
+        text: "Clear personal notes",
+        style: "danger",
+        value: "clear",
+        confirm: CLEAR_MEMORY_CONFIRM,
+      }),
+    ),
+  );
+  return blocks;
+}
+
+function scheduleBlocks(state: HomeState): types.KnownBlock[] {
+  const schedules = state.schedules;
+  if (schedules === undefined) return [];
+  const blocks: types.KnownBlock[] = [
+    section(`*Scheduled tasks*\n${schedules.length} task(s)`),
+  ];
+  if (schedules.length === 0) {
+    blocks.push(context("No scheduled tasks. Ask Claude to create one in a conversation."));
+  }
+  for (const schedule of schedules.slice(0, 10)) {
+    const prompt = redact(schedule.prompt).replace(/</g, "&lt;").replace(/>/g, "&gt;").slice(0, 200);
+    blocks.push(
+      section(
+        `${describe(schedule)}${schedule.enabled ? "" : " · paused"}\n> ${prompt}`,
+      ),
+    );
+    blocks.push(
+      actions(
+        button({
+          actionId: schedule.enabled
+            ? HOME_SCHEDULE_PAUSE_ACTION_ID
+            : HOME_SCHEDULE_RESUME_ACTION_ID,
+          text: schedule.enabled ? "Pause" : "Resume",
+          value: schedule.id,
+        }),
+        button({
+          actionId: HOME_SCHEDULE_DELETE_ACTION_ID,
+          text: "Delete",
+          style: "danger",
+          value: schedule.id,
+          confirm: {
+            title: "Delete scheduled task?",
+            text: "This deletes this scheduled task. It cannot be undone.",
+            confirm: "Delete",
+            deny: "Cancel",
+          },
+        }),
+      ),
+    );
+  }
+  return blocks;
+}
 
 // ---------------------------------------------------------------------------
 // Sections
@@ -324,6 +440,94 @@ function modelBlocks(state: HomeState): types.KnownBlock[] {
   ];
 }
 
+function effortBlocks(state: HomeState): types.KnownBlock[] {
+  const effort = state.effort;
+  if (effort === undefined) return [];
+  const options = [
+    { text: { type: "plain_text" as const, text: "Default" }, value: "default" },
+    ...EFFORT_LEVELS.map((level) => ({
+      text: { type: "plain_text" as const, text: effortDisplayName(level) },
+      value: level,
+    })),
+  ];
+  const currentValue = effort.current ?? "default";
+  const initial = options.find((option) => option.value === currentValue);
+  return [
+    section(
+      `*Effort*\n${effortDisplayName(effort.current)}${effort.usingDefault ? " (default)" : ""}`,
+    ),
+    {
+      type: "actions",
+      block_id: HOME_EFFORT_BLOCK_ID,
+      elements: [
+        {
+          type: "static_select",
+          action_id: HOME_EFFORT_SELECT_ACTION_ID,
+          placeholder: { type: "plain_text", text: "Pick effort" },
+          options,
+          ...(initial ? { initial_option: initial } : {}),
+        },
+      ],
+    },
+  ];
+}
+
+function connectorBlocks(state: HomeState): types.KnownBlock[] {
+  const connectors = state.connectors;
+  if (connectors === undefined) return [];
+  const blocks: types.KnownBlock[] = [
+    section(`*Connectors*\n${connectors.length} remote MCP connector(s)`),
+  ];
+  if (connectors.length === 0) {
+    blocks.push(
+      context(
+        "No connectors yet. Add an HTTPS MCP server; its tools ask for your approval before each call unless they are read-only or you choose Always allow.",
+      ),
+    );
+  }
+  for (const connector of connectors.slice(0, 5)) {
+    const header = connector.readable
+      ? `${connector.name} · ${connector.transport} · ${connector.enabled ? "enabled" : "disabled"} · ${connector.url}`
+      : `${connector.name} · unreadable (replace or remove)`;
+    blocks.push(section(`• ${redact(header).slice(0, 500)}`));
+    blocks.push(
+      actions(
+        button({
+          actionId: HOME_CONNECTOR_TOGGLE_ACTION_ID,
+          text: connector.enabled ? "Disable" : "Enable",
+          value: connector.id,
+        }),
+        button({
+          actionId: HOME_CONNECTOR_REMOVE_ACTION_ID,
+          text: "Remove",
+          style: "danger",
+          value: connector.id,
+          confirm: {
+            title: "Remove connector?",
+            text: "This removes the connector and its saved secret from your account.",
+            confirm: "Remove",
+            deny: "Cancel",
+          },
+        }),
+      ),
+    );
+  }
+  if (connectors.length > 5) {
+    blocks.push(context(`…and ${connectors.length - 5} more; use \`!connectors\` to manage them all.`));
+  }
+  blocks.push(
+    actions(
+      button({
+        actionId: HOME_CONNECTOR_ADD_ACTION_ID,
+        text: "Add connector",
+        style: "primary",
+        value: "add",
+      }),
+    ),
+  );
+  return blocks;
+}
+
 function sessionsBlocks(state: HomeState): types.KnownBlock[] {
   const count = Math.max(0, Math.trunc(state.sessions));
   return [
@@ -346,10 +550,14 @@ function helpBlocks(): types.KnownBlock[] {
   return [
     { type: "divider" },
     context(
-      "`/claude-login` connect · `/claude-logout` disconnect · `/claude-reset` clear sessions · " +
-        "`/claude-model` pick a model · `!model` in a DM or thread picks a model too · " +
-        "`!stats` shows your usage (and `!stats on|off|full` sets the footer) · " +
-        "`!stop` in a thread stops a run.",
+      "`/claude-login` connect · `/claude-logout` disconnect & pause schedules · `/claude-reset` clear sessions · " +
+        "`/claude-model` pick a model · `!help` every command · `!model` pick a model · " +
+        "`!effort low|medium|high|xhigh|max|default` effort · `!configure` channel settings · " +
+        "`!stats` usage (and `!stats on|off|full`) · `!budget` monthly budget · `!stop` stop a run · " +
+        "`!memory` / `!memory forget <id>` / `!memory clear` · " +
+        "`!tasks` / `!tasks pause|resume|delete <id>` · `!connectors` · `!skills` · " +
+        "`!knowledge` · `!research <question>` · `!status` · `!restart` · `!fork <prompt>` · " +
+        "`!mute` / `!unmute`.",
     ),
   ];
 }
@@ -372,7 +580,9 @@ export function homeView(state: HomeState): types.KnownBlock[] {
   add(headerBlocks);
   add(() => accountBlocks(state));
   add(() => modelBlocks(state));
+  add(() => effortBlocks(state));
   add(() => sessionsBlocks(state));
+  add(() => connectorBlocks(state));
   add(() =>
     state.usage === undefined
       ? []
@@ -386,9 +596,12 @@ export function homeView(state: HomeState): types.KnownBlock[] {
           blockId: HOME_STATS_BLOCK_ID,
         }),
   );
+  add(() => memoryBlocks(state));
+  add(() => scheduleBlocks(state));
   add(helpBlocks);
 
-  // Slack allows 100 blocks in a Home view.
+  // Slack allows at most 100 blocks in a Home view; the cap is explicit and
+  // sections are ordered so the important controls are never pushed out.
   return blocks.slice(0, 100);
 }
 

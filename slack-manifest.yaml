@@ -57,6 +57,23 @@ oauth_config:
       - im:write
       # Download user attachments (message file_share / mentions with files).
       - files:read
+      # --- Slack tools (src/slackTools.ts) ---------------------------------
+      # conversations.info / conversations.members / users.conversations, i.e.
+      # knowing which conversations exist and who is in them. Every access
+      # decision is checked against these.
+      - channels:read
+      - groups:read
+      - mpim:read
+      # get_user: display name, title and timezone only. Also tells the bot
+      # whether a requester is a Slack guest, which tightens the access rules.
+      - users:read
+      # add_reaction (current thread only).
+      - reactions:write
+      # Read reactions so a requester's thumbs-down on a Claude reply can mute
+      # that thread (reaction_added events).
+      - reactions:read
+      # send_file: files.uploadV2 of a file from the requester's workspace.
+      - files:write
       # Note: the live activity block and text streaming only need chat:write
       # (already above). assistant.threads.setStatus is attempted through the
       # compatibility bridge with chat:write and is treated as optional; the
@@ -69,10 +86,13 @@ settings:
       - message.im
       # The Home tab: republished on every open (and after every change).
       - app_home_opened
-      # `!stop` typed in a channel/group thread. Only that exact message is
-      # acted on; every other channel message is ignored immediately.
+      # Channel/group thread messages: `!` commands, muted threads, opt-in
+      # thread replies where Claude already answered, and (in auto mode) the
+      # classified top-level questions. Everything else is ignored.
       - message.channels
       - message.groups
+      # A thumbs-down reaction by the requester on a Claude reply mutes the thread.
+      - reaction_added
   interactivity:
     is_enabled: true
   org_deploy_enabled: false

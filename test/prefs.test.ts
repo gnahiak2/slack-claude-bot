@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { PrefsStore } from "../src/prefs.ts";
-import { readJsonFile, writeJsonAtomic } from "../src/store.ts";
+import { CorruptStoreError, writeJsonAtomic } from "../src/store.ts";
 
 async function tempFile(): Promise<string> {
   const dir = await fs.mkdtemp(path.join(tmpdir(), "scb-prefs-"));
@@ -61,18 +61,13 @@ test("PrefsStore: clearModel forgets one user only", async () => {
   assert.equal(reloaded.getModel("U2"), "claude-sonnet-5-5");
 });
 
-test("PrefsStore: a corrupt file starts empty instead of failing startup", async () => {
+test("PrefsStore: a corrupt file refuses to start and is left in place", async () => {
   const file = await tempFile();
   await fs.writeFile(file, "{ not json", { mode: 0o600 });
 
   const store = new PrefsStore(file);
-  await store.init();
-  assert.equal(store.getModel("U1"), null);
-
-  await store.setModel("U1", "claude-haiku-5-5");
-  const parsed = await readJsonFile<{ version: number; users: Record<string, unknown> }>(file);
-  assert.equal(parsed?.version, 1);
-  assert.deepEqual(Object.keys(parsed?.users ?? {}), ["U1"]);
+  await assert.rejects(store.init(), CorruptStoreError);
+  assert.equal(await fs.readFile(file, "utf8"), "{ not json");
 });
 
 test("PrefsStore: a loosened mode is repaired on read", async () => {
@@ -145,4 +140,59 @@ test("PrefsStore: a stored footer value that is not a mode is ignored", async ()
   const store = new PrefsStore(file);
   await store.init();
   assert.equal(store.getFooter("U1"), null);
+});
+
+test("PrefsStore: effort is saved per user, persisted and independent of model/footer", async () => {
+  const file = await tempFile();
+  const store = new PrefsStore(file);
+  await store.init();
+  assert.equal(store.getEffort("U1"), null);
+  await store.setEffort("U1", "xhigh");
+  await store.setModel("U1", "claude-sonnet-5-5");
+  await store.setFooter("U1", "full");
+  assert.equal(store.getEffort("U1"), "xhigh");
+  assert.equal(store.getModel("U1"), "claude-sonnet-5-5");
+  assert.equal(store.getFooter("U1"), "full");
+
+  await store.clearEffort("U1");
+  assert.equal(store.getEffort("U1"), null);
+  assert.equal(store.getModel("U1"), "claude-sonnet-5-5");
+  assert.equal(store.getFooter("U1"), "full");
+
+  await store.setEffort("U1", "max");
+  await store.clearModel("U1");
+  assert.equal(store.getEffort("U1"), "max");
+
+  const reloaded = new PrefsStore(file);
+  await reloaded.init();
+  assert.equal(reloaded.getEffort("U1"), "max");
+  await assert.rejects(() => store.setEffort("U1", "enormous" as never));
+});
+
+test("PrefsStore: an invalid stored effort value is ignored", async () => {
+  const file = await tempFile();
+  await writeJsonAtomic(file, {
+    version: 1,
+    users: {
+      U1: { effort: "extreme", updatedAt: "2026-12-13T00:00:00.000Z" },
+    },
+  });
+  const store = new PrefsStore(file);
+  await store.init();
+  assert.equal(store.getEffort("U1"), null);
+});
+
+test("effort helpers: levels, parsing and unsupported-model retry detection", async () => {
+  const { EFFORT_LEVELS, parseEffort, effortDisplayName, shouldRetryWithoutEffort } =
+    await import("../src/effort.ts");
+  assert.deepEqual([...EFFORT_LEVELS], ["low", "medium", "high", "xhigh", "max"]);
+  assert.equal(parseEffort("xhigh"), "xhigh");
+  assert.equal(parseEffort(" DEFAULT "), "default");
+  assert.equal(parseEffort("ultra"), null);
+  assert.equal(parseEffort(""), null);
+  assert.equal(effortDisplayName("xhigh"), "Extra high (xhigh)");
+  assert.equal(effortDisplayName(null), "Default");
+  assert.equal(shouldRetryWithoutEffort("effort is not supported for this model"), true);
+  assert.equal(shouldRetryWithoutEffort("invalid effort level"), true);
+  assert.equal(shouldRetryWithoutEffort("rate limit exceeded"), false);
 });

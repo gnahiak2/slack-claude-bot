@@ -1,4 +1,4 @@
-import { Mutex, isSafeSlackId, readJsonFile, writeJsonAtomic } from "./store.js";
+import { Mutex, isSafeSlackId, loadStoreData, readJsonFile, writeJsonAtomic } from "./store.js";
 
 /**
  * Stable per-Slack-user numeric uids.
@@ -37,30 +37,33 @@ export class UidStore {
   constructor(private readonly filePath: string) {}
 
   async init(): Promise<void> {
-    const parsed = await readJsonFile<UidsFile>(this.filePath);
+    // An unknown version or shape refuses to start (loadStoreData throws); a
+    // missing file is a fresh deployment.
+    const data = loadStoreData<UidsFile>(
+      this.filePath,
+      await readJsonFile<UidsFile>(this.filePath),
+      { required: ["users"] },
+    );
 
-    if (parsed && parsed.version === 1 && parsed.users) {
-      const users: Record<string, number> = {};
-      let highest = AGENT_UID_BASE - 1;
+    const users: Record<string, number> = {};
+    let highest = AGENT_UID_BASE - 1;
 
-      for (const [userId, uid] of Object.entries(parsed.users)) {
-        if (!isSafeSlackId(userId)) continue;
-        if (!Number.isInteger(uid) || uid < AGENT_UID_BASE || uid > AGENT_UID_MAX) {
-          continue;
-        }
-        users[userId] = uid;
-        if (uid > highest) highest = uid;
+    for (const [userId, uid] of Object.entries(data.users ?? {})) {
+      if (!isSafeSlackId(userId)) continue;
+      if (!Number.isInteger(uid) || uid < AGENT_UID_BASE || uid > AGENT_UID_MAX) {
+        continue;
       }
-
-      // Never trust a corrupted/rewound counter to hand out a uid again.
-      const storedNext = Number.isInteger(parsed.nextUid) ? parsed.nextUid : AGENT_UID_BASE;
-      this.nextUid = Math.max(storedNext, highest + 1, AGENT_UID_BASE);
-      this.users = users;
-      return;
+      users[userId] = uid;
+      if (uid > highest) highest = uid;
     }
 
-    this.nextUid = AGENT_UID_BASE;
-    this.users = {};
+    // Never trust a corrupted/rewound counter to hand out a uid again.
+    const storedNext =
+      typeof data.nextUid === "number" && Number.isInteger(data.nextUid)
+        ? data.nextUid
+        : AGENT_UID_BASE;
+    this.nextUid = Math.max(storedNext, highest + 1, AGENT_UID_BASE);
+    this.users = users;
   }
 
   /** Existing uid, or null when the user has never had one. */

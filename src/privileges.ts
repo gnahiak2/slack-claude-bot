@@ -1,7 +1,17 @@
+import { spawn } from "node:child_process";
 import { existsSync, promises as fs } from "node:fs";
 import type { Dirent } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+import {
+  PRIVATE_DIR_MODE,
+  STATE_SUBDIRS,
+  USER_DIR_MODE,
+  prepareState,
+  prepareWorkspace,
+  putUpload,
+} from "./agentFsOps.js";
 import { isValidAgentUid } from "./uids.js";
 
 /**
@@ -19,7 +29,7 @@ import { isValidAgentUid } from "./uids.js";
  *   data/                     root:root 0700   no agent can list it
  *   workspaces/               root:root 0755   agents can traverse, not create
  *   workspaces/<slackUserId>  <uid>:0 0710     cwd; only that uid (and gid 0)
- *   workspaces/<id>/uploads   root:root 0755   bot-owned drop directory
+ *   workspaces/<id>/uploads   <uid>:<uid> 0700 created by the uid itself
  *   agent-state/              root:root 0755   parent the bot can traverse
  *   agent-state/<uid>         <uid>:0 0710     per-user state root
  *   agent-state/<uid>/home    <uid>:<uid> 0700 HOME
@@ -38,22 +48,6 @@ export const AGENT_WRAPPER = "/usr/local/bin/claude-as-agent";
 
 const BOT_UID = 0;
 const BOT_GID = 0;
-
-/**
- * Mode for workspaces/<slackUserId> and agent-state/<uid>.
- *
- * 0710, not 0700: the SDK spawns the agent with `cwd` = the workspace, and the
- * chdir happens in the child before setpriv runs, while it is still uid 0. The
- * bot has dropped CAP_DAC_OVERRIDE (deliberately), so it needs the `--x` bit to
- * enter the directory at all - but it cannot list or read what the agent wrote.
- */
-const USER_DIR_MODE = 0o710;
-
-/** Bot-owned per-user directory that receives downloaded Slack files. */
-const UPLOADS_MODE = 0o755;
-
-/** Private directories inside agent-state/<uid>. */
-const PRIVATE_DIR_MODE = 0o700;
 
 /** True when this process is uid 0 (i.e. inside the container, not local dev). */
 export function runningAsRoot(): boolean {
@@ -150,6 +144,9 @@ async function chownPath(target: string, uid: number, gid: number): Promise<bool
 
 async function chmodPath(target: string, mode: number): Promise<void> {
   try {
+    // chmod follows symlinks; never let it.
+    const info = await fs.lstat(target);
+    if (info.isSymbolicLink()) return;
     await fs.chmod(target, mode);
   } catch (err) {
     if (isIgnorableFsError(err)) return;
@@ -162,88 +159,177 @@ async function lstatOrNull(target: string) {
 }
 
 /**
- * Take a directory back to the bot so it can chmod and read it again. The bot
- * has CAP_CHOWN but not CAP_FOWNER, so chown must come before chmod.
+ * The one rule behind everything below: root only touches a path when EVERY
+ * parent of that path is root-controlled (/app, /app/workspaces,
+ * /app/agent-state, /app/data), i.e. the entry itself cannot be renamed or
+ * swapped by an agent. That covers `workspaces/<id>` and `agent-state/<uid>`
+ * themselves (lstat, lchown, chmod of that one entry), but never anything
+ * beneath them: the agent uid owns those directories and
+ * can rename, replace and symlink their contents at any moment, including from
+ * a still-running process or a leftover background job. Whatever has to
+ * happen inside them (mkdir, writes, mode fixes) is done by `runAsAgent`, a
+ * short helper that runs as the user's own uid, so the kernel enforces the
+ * limits. Root never walks, deletes or recursively chowns a user tree.
  */
-async function takeBack(target: string): Promise<void> {
-  await chownPath(target, BOT_UID, BOT_GID);
-  await chmodPath(target, 0o700);
+
+/** Thrown when a per-user directory cannot be made safe without walking it as root. */
+export class UnsafeUserDirError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsafeUserDirError";
+  }
+}
+
+const HELPER_PATH = fileURLToPath(new URL("./agentFsCli.js", import.meta.url));
+const HELPER_TIMEOUT_MS = 30_000;
+const HELPER_PATH_ENV = "/usr/local/bin:/usr/bin:/bin";
+
+/** setpriv arguments: the same privilege drop as docker/claude-as-agent. */
+export function agentSetprivArgs(uid: number): string[] {
+  if (!isValidAgentUid(uid)) throw new Error(`Refusing invalid agent uid ${uid}`);
+  return [
+    `--reuid=${uid}`,
+    `--regid=${uid}`,
+    "--clear-groups",
+    "--inh-caps=-all",
+    "--bounding-set=-all",
+    "--no-new-privs",
+    "--",
+  ];
 }
 
 /**
- * Recursively hand `target` and everything below it to `uid`.
- *
- * Directories owned by somebody else are first reclaimed to the bot (chown,
- * then chmod) so they can be listed; symlinks are lchown'd and never followed.
- * Nothing here trusts the tree: a malicious agent may have planted whatever it
- * likes inside its own workspace.
+ * Run `agentFsCli.js <args>` as `uid`: no shell, variable data only in argv or
+ * on stdin, an empty environment apart from PATH (no tokens, no keys), cwd "/".
+ * Inside the container this goes through setpriv; outside it (local dev, unit
+ * tests) the same operation runs in-process as the developer's own uid.
  */
-async function handTreeToUid(target: string, uid: number): Promise<number> {
-  let stat;
-  try {
-    stat = await fs.lstat(target);
-  } catch {
-    return 0;
+export async function runAsAgent(
+  uid: number,
+  args: string[],
+  input?: Buffer,
+): Promise<void> {
+  if (!agentSandboxAvailable()) {
+    await runInProcess(args, input);
+    return;
   }
 
-  let changed = 0;
+  const argv = [...agentSetprivArgs(uid), process.execPath, HELPER_PATH, ...args];
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn("setpriv", argv, {
+      cwd: "/",
+      env: { PATH: HELPER_PATH_ENV },
+      stdio: ["pipe", "ignore", "pipe"],
+      shell: false,
+    });
 
-  if (stat.isSymbolicLink()) {
-    if (await chownPath(target, uid, uid)) changed += 1;
-    return changed;
-  }
-
-  if (stat.isDirectory()) {
-    if (runningAsRoot()) {
-      if (stat.uid !== BOT_UID || stat.gid !== BOT_GID) {
-        await chownPath(target, BOT_UID, BOT_GID);
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderr.length < 2048) stderr += chunk.toString("utf8");
+    });
+    const timer = setTimeout(() => child.kill("SIGKILL"), HELPER_TIMEOUT_MS);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else {
+        reject(
+          new Error(
+            `agent helper failed (${signal ?? `exit ${code}`}): ${stderr.trim().slice(0, 500)}`,
+          ),
+        );
       }
-      // Tighten before handing ownership away: chmod needs ownership (the bot
-      // has no CAP_FOWNER), and agent-created dirs may be world-readable.
-      await chmodPath(target, PRIVATE_DIR_MODE);
-    }
+    });
+    // EPIPE when the helper exits early is reported through "close".
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(input ?? Buffer.alloc(0));
+  });
+}
 
-    let entries: Dirent[] = [];
-    try {
-      entries = await fs.readdir(target, { withFileTypes: true });
-    } catch {
-      entries = [];
-    }
-    for (const entry of entries) {
-      changed += await handTreeToUid(path.join(target, entry.name), uid);
-    }
+async function runInProcess(args: string[], input?: Buffer): Promise<void> {
+  const [cmd, a, b, c] = args;
+  if (cmd === "put" && a && b && c) {
+    await putUpload({ workspaceDir: a, ts: b, name: c, data: input ?? Buffer.alloc(0) });
+  } else if (cmd === "prepare-workspace" && a) {
+    await prepareWorkspace(a);
+  } else if (cmd === "prepare-state" && a) {
+    await prepareState(a);
+  } else {
+    throw new Error("unknown agent helper command");
   }
+}
 
-  if (await chownPath(target, uid, uid)) changed += 1;
-  return changed;
+/** Save one attachment into the user's workspace as that user. */
+export async function putUploadAsAgent(opts: {
+  uid: number;
+  workspaceDir: string;
+  ts: string;
+  name: string;
+  data: Buffer;
+}): Promise<void> {
+  await runAsAgent(
+    opts.uid,
+    ["put", opts.workspaceDir, opts.ts, opts.name],
+    opts.data,
+  );
 }
 
 /**
- * Verify `<workspace>/uploads` is a real, bot-owned directory. A symlink or
- * non-directory is removed (never followed); a real directory is just taken
- * back to root so its existing (agent-owned) files stay where they are.
+ * Take over the per-user root directory `dir` (workspaces/<id> or
+ * agent-state/<uid>): create it if missing, replace a planted symlink, and
+ * leave it `<uid>:0`. Returns true when its mode still needs the owner (the
+ * helper) to fix it, because root has no CAP_FOWNER once the uid owns it.
+ *
+ * `dir` sits directly under a root-controlled parent, so the entry cannot be
+ * swapped. Contents are never touched.
  */
-async function prepareUploadsDir(workspaceDir: string): Promise<void> {
-  const uploadsDir = path.join(workspaceDir, "uploads");
-  const info = await lstatOrNull(uploadsDir);
-
-  if (info !== null && (!info.isDirectory() || info.isSymbolicLink())) {
-    await fs.rm(uploadsDir, { recursive: false, force: true }).catch(() => undefined);
-  }
-
-  await fs.mkdir(uploadsDir, { mode: UPLOADS_MODE }).catch((err: unknown) => {
+async function claimUserRoot(dir: string, uid: number): Promise<boolean> {
+  await fs.mkdir(path.dirname(dir), { recursive: true });
+  await fs.mkdir(dir, { mode: 0o700 }).catch((err: unknown) => {
     if (errCode(err) !== "EEXIST") throw err;
   });
-  await chownPath(uploadsDir, BOT_UID, BOT_GID);
-  await chmodPath(uploadsDir, UPLOADS_MODE);
+
+  const info = await lstatOrNull(dir);
+  if (info !== null && info.isSymbolicLink()) {
+    // unlink() removes the link itself and never follows it.
+    await fs.unlink(dir);
+    await fs.mkdir(dir, { mode: 0o700 });
+  } else if (info !== null && !info.isDirectory()) {
+    throw new UnsafeUserDirError(`${dir} exists but is not a directory`);
+  }
+
+  // Path-based on purpose: root has no CAP_DAC_OVERRIDE, so it cannot open a
+  // `<uid>:0 0710` directory (group has only --x) to get an fd. This is still
+  // race-free because the entry's parent is root-controlled, so the agent can
+  // neither rename nor replace `dir`; and lchown never follows a symlink.
+  const st = await fs.lstat(dir);
+  if (!st.isDirectory()) throw new UnsafeUserDirError(`${dir} is not a directory`);
+  if (st.uid !== BOT_UID && st.uid !== uid) {
+    throw new UnsafeUserDirError(
+      `${dir} is owned by uid ${st.uid}, not by the bot or agent uid ${uid}. ` +
+        `Refusing to re-own it as root (its contents could have been rearranged by that uid at any time). ` +
+        `Stop the bot and run \`chown -R ${uid}:0 ${dir}\` offline, or move the directory away, then restart.`,
+    );
+  }
+  if (st.uid === BOT_UID) {
+    // Root still owns it: chmod must come first (no CAP_FOWNER afterwards).
+    await fs.chmod(dir, USER_DIR_MODE);
+    await fs.lchown(dir, uid, BOT_GID);
+    return false;
+  }
+  if (st.gid !== BOT_GID) await fs.lchown(dir, uid, BOT_GID);
+  return (st.mode & 0o7777) !== USER_DIR_MODE;
 }
 
 /**
- * Create/fix one user's workspace.
+ * Create/fix one user's workspace: `<uid>:0 0710`, nothing else.
  *
- * Fast path: already `<uid>:0 0710` with a bot-owned `uploads/`, so a running
- * agent is never interrupted. Slow path: take the directory back, fix the tree,
- * recreate `uploads/`, then hand the top level to the user.
+ * `uploads/` is no longer prepared here. It is an ordinary directory owned by
+ * the agent uid, created (or, for an old bot-owned one, renamed aside) by the
+ * helper the first time a file is saved. Old installs need no tree walk.
  */
 export async function ensureWorkspace(opts: {
   workspaceDir: string;
@@ -252,123 +338,57 @@ export async function ensureWorkspace(opts: {
   if (!isValidAgentUid(opts.uid)) {
     throw new Error(`Refusing invalid agent uid ${opts.uid}`);
   }
-
   const { workspaceDir, uid } = opts;
 
-  await fs.mkdir(workspaceDir, { recursive: true, mode: 0o700 });
-  // Local dev has no ownership split; the bot owns everything anyway.
-  await fs.mkdir(path.join(workspaceDir, "uploads"), {
-    recursive: true,
-    mode: UPLOADS_MODE,
-  });
-  if (!runningAsRoot()) return;
-
-  const info = await lstatOrNull(workspaceDir);
-  const ready =
-    info !== null &&
-    info.isDirectory() &&
-    !info.isSymbolicLink() &&
-    info.uid === uid &&
-    info.gid === BOT_GID &&
-    (info.mode & 0o7777) === USER_DIR_MODE;
-
-  const uploadsInfo = await lstatOrNull(path.join(workspaceDir, "uploads"));
-  const uploadsReady =
-    uploadsInfo !== null &&
-    uploadsInfo.isDirectory() &&
-    uploadsInfo.uid === BOT_UID &&
-    uploadsInfo.gid === BOT_GID &&
-    (uploadsInfo.mode & 0o7777) === UPLOADS_MODE;
-
-  if (ready && uploadsReady) return;
-
-  if (info !== null && info.isSymbolicLink()) {
-    // A symlinked workspace would make every later chown/write follow it.
-    await fs.rm(workspaceDir, { force: true }).catch(() => undefined);
+  if (!runningAsRoot()) {
+    // Local dev has no ownership split; the bot owns everything anyway.
     await fs.mkdir(workspaceDir, { recursive: true, mode: 0o700 });
+    return;
   }
 
-  await takeBack(workspaceDir);
-
-  // Fix every existing entry except uploads/, which stays bot-owned so the bot
-  // can create the per-message subdirectories later.
-  let entries: Dirent[] = [];
-  try {
-    entries = await fs.readdir(workspaceDir, { withFileTypes: true });
-  } catch {
-    entries = [];
-  }
-  for (const entry of entries) {
-    if (entry.name === "uploads") continue;
-    await handTreeToUid(path.join(workspaceDir, entry.name), uid);
-  }
-  await prepareUploadsDir(workspaceDir);
-
-  // The top level is the only directory the bot may traverse (gid 0, --x).
-  await chmodPath(workspaceDir, USER_DIR_MODE);
-  await chownPath(workspaceDir, uid, BOT_GID);
+  const modeNeedsOwner = await claimUserRoot(workspaceDir, uid);
+  if (modeNeedsOwner) await runAsAgent(uid, ["prepare-workspace", workspaceDir]);
 }
 
-/** Create/fix `agent-state/<uid>` plus home/, claude/ and tmp/. */
+/** Create/fix `agent-state/<uid>`; home/, claude/ and tmp/ are made as the uid. */
 async function ensureUserStateDir(opts: {
   uid: number;
   log?: (message: string) => void;
 }): Promise<void> {
-  const stateDir = agentStateDir();
-  const userStateDir = path.join(stateDir, String(opts.uid));
-  const homeDir = path.join(userStateDir, "home");
-  const configDir = path.join(userStateDir, "claude");
-  const tmpDir = path.join(userStateDir, "tmp");
+  const userStateDir = path.join(agentStateDir(), String(opts.uid));
 
-  await fs.mkdir(userStateDir, { recursive: true, mode: 0o700 });
-  for (const dir of [homeDir, configDir, tmpDir]) {
-    await fs.mkdir(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
+  if (!runningAsRoot()) {
+    for (const name of STATE_SUBDIRS) {
+      await fs.mkdir(path.join(userStateDir, name), {
+        recursive: true,
+        mode: PRIVATE_DIR_MODE,
+      });
+    }
+    return;
   }
-  if (!runningAsRoot()) return;
 
-  const info = await lstatOrNull(userStateDir);
-  const ready =
-    info !== null &&
-    info.isDirectory() &&
-    !info.isSymbolicLink() &&
-    info.uid === opts.uid &&
-    info.gid === BOT_GID &&
-    (info.mode & 0o7777) === USER_DIR_MODE;
+  const modeNeedsOwner = await claimUserRoot(userStateDir, opts.uid);
 
-  const childrenReady =
-    ready &&
-    (await Promise.all(
-      [homeDir, configDir, tmpDir].map(async (dir) => {
-        const child = await lstatOrNull(dir);
+  // Read-only look (lstat) to decide whether the helper has any work to do; a
+  // wrong answer costs one unnecessary or one delayed helper run, never a write.
+  const childrenReady = (
+    await Promise.all(
+      STATE_SUBDIRS.map(async (name) => {
+        const child = await lstatOrNull(path.join(userStateDir, name));
         return (
           child !== null &&
           child.isDirectory() &&
           child.uid === opts.uid &&
-          child.gid === opts.uid &&
           (child.mode & 0o7777) === PRIVATE_DIR_MODE
         );
       }),
-    )).every(Boolean);
+    )
+  ).every(Boolean);
 
-  if (childrenReady) return;
-
-  if (info !== null && info.isSymbolicLink()) {
-    await fs.rm(userStateDir, { force: true }).catch(() => undefined);
-    await fs.mkdir(userStateDir, { recursive: true, mode: 0o700 });
+  if (modeNeedsOwner || !childrenReady) {
+    await runAsAgent(opts.uid, ["prepare-state", userStateDir]);
+    opts.log?.(`prepared ${userStateDir} for uid ${opts.uid}`);
   }
-
-  await takeBack(userStateDir);
-
-  for (const dir of [homeDir, configDir, tmpDir]) {
-    await fs.mkdir(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
-    await handTreeToUid(dir, opts.uid);
-  }
-
-  // chmod before chown: the bot owns the directory until the last step and has
-  // no CAP_FOWNER to change modes afterwards.
-  await chmodPath(userStateDir, USER_DIR_MODE);
-  await chownPath(userStateDir, opts.uid, BOT_GID);
-  opts.log?.(`prepared ${userStateDir} for uid ${opts.uid}`);
 }
 
 /** Create every directory for one user's agent and return their paths. */
@@ -450,15 +470,21 @@ export async function prepareRuntimeDirs(opts: {
     await chmodPath(stateDir, 0o755);
 
     // Legacy shared config dir from the single-uid image. Its transcripts are
-    // per-user now; reclaim it to root so it is not readable by any agent.
+    // per-user now; make it root-only so no agent can read it. Only the
+    // directory itself is touched (its parent, agent-state/, is root-owned):
+    // its contents belonged to an old agent uid and are deliberately NOT
+    // walked, chowned or deleted as root.
     const legacy = path.join(stateDir, "claude");
     const legacyInfo = await lstatOrNull(legacy);
     if (legacyInfo !== null) {
-      await takeBack(legacy);
-      await handTreeToUid(legacy, BOT_UID);
-      await chmodPath(legacy, 0o700);
+      if (legacyInfo.isSymbolicLink() || !legacyInfo.isDirectory()) {
+        await fs.unlink(legacy);
+      } else {
+        await chownPath(legacy, BOT_UID, BOT_GID);
+        await chmodPath(legacy, 0o700);
+      }
       opts.log(
-        `found legacy shared ${legacy}; it is no longer used (per-user config dirs are agent-state/<uid>/claude)`,
+        `found legacy shared ${legacy}; it is now root-only and unused (per-user config dirs are agent-state/<uid>/claude). Its contents were not walked.`,
       );
     }
   }

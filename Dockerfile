@@ -42,7 +42,19 @@ RUN apt-get update \
         git \
         libstdc++6 \
         util-linux \
+        python3 \
+        python3-pip \
     && rm -rf /var/lib/apt/lists/*
+
+# Pinned libraries behind the bundled document/spreadsheet/slides/research
+# skills. Installing as root makes them root-owned and readable by every agent
+# uid; `--break-system-packages` is Debian's flag for system-site installs.
+RUN PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install --no-cache-dir \
+        python-docx==1.1.2 \
+        openpyxl==3.1.5 \
+        python-pptx==1.0.2 \
+        beautifulsoup4==4.12.3 \
+    && python3 -c "import docx, openpyxl, pptx, bs4; print('doc libs ok')"
 
 WORKDIR /app
 
@@ -60,6 +72,13 @@ RUN set -eux; \
     "$BIN" --version
 
 COPY --from=build /app/dist ./dist
+
+# Bundled skills: a root-owned, agent-readable local plugin directory. The bot
+# loads it explicitly per run; agents cannot modify it (no write bits).
+COPY plugins/slack-skills /app/plugins/slack-skills
+RUN chown -R root:root /app/plugins/slack-skills \
+    && find /app/plugins/slack-skills -type d -exec chmod 0755 {} + \
+    && find /app/plugins/slack-skills -type f -exec chmod 0644 {} +
 
 # --- directory ownership ----------------------------------------------------
 # data/ is root-only; workspaces/ and agent-state/ are root-owned parents that

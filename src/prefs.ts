@@ -1,5 +1,6 @@
+import { isEffortLevel, type EffortLevel } from "./effort.js";
 import type { FooterMode } from "./stats.js";
-import { Mutex, isSafeSlackId, readJsonFile, writeJsonAtomic } from "./store.js";
+import { Mutex, isSafeSlackId, loadStoreData, readJsonFile, writeJsonAtomic } from "./store.js";
 
 /**
  * Per-user preferences: `data/prefs.json`.
@@ -19,6 +20,8 @@ import { Mutex, isSafeSlackId, readJsonFile, writeJsonAtomic } from "./store.js"
 export interface PrefRecord {
   /** Saved model id. Absent when the user never picked one. */
   model?: string;
+  /** Saved effort level. Absent means "no preference". */
+  effort?: EffortLevel;
   /** Stats-footer preference. Absent means "use STATS_FOOTER". */
   footer?: FooterMode;
   updatedAt: string;
@@ -36,12 +39,12 @@ export class PrefsStore {
   constructor(private readonly filePath: string) {}
 
   async init(): Promise<void> {
-    const parsed = await readJsonFile<PrefsFile>(this.filePath);
-    if (parsed && parsed.version === 1 && parsed.users) {
-      this.users = parsed.users;
-    } else {
-      this.users = {};
-    }
+    const data = loadStoreData<PrefsFile>(
+      this.filePath,
+      await readJsonFile<PrefsFile>(this.filePath),
+      { required: ["users"] },
+    );
+    this.users = data.users ?? {};
   }
 
   /** The saved model for this user, or null when they never chose one. */
@@ -67,12 +70,57 @@ export class PrefsStore {
       if (!record || record.model === undefined) return false;
 
       const next = { ...this.users };
-      if (record.footer === undefined) {
+      const remaining: PrefRecord = {
+        ...(record.effort !== undefined ? { effort: record.effort } : {}),
+        ...(record.footer !== undefined ? { footer: record.footer } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      if (remaining.effort === undefined && remaining.footer === undefined) {
         delete next[userId];
       } else {
-        next[userId] = { footer: record.footer, updatedAt: new Date().toISOString() };
+        next[userId] = remaining;
       }
       this.users = next;
+      await this.persist();
+      return true;
+    });
+  }
+
+  /** The saved effort level for this user, or null when not set. */
+  getEffort(userId: string): EffortLevel | null {
+    const record = this.users[userId];
+    const value = record?.effort;
+    return isEffortLevel(value) ? value : null;
+  }
+
+  async setEffort(userId: string, effort: EffortLevel): Promise<void> {
+    if (!isSafeSlackId(userId)) throw new Error("Invalid Slack user id");
+    if (!isEffortLevel(effort)) throw new Error("Invalid effort level");
+    await this.mutex.run(async () => {
+      await this.patch(userId, { effort });
+    });
+  }
+
+  /** Forget this user's effort choice (back to the channel/server default). */
+  async clearEffort(userId: string): Promise<boolean> {
+    return this.mutex.run(async () => {
+      const record = this.users[userId];
+      if (!record || record.effort === undefined) return false;
+      const nextUsers = { ...this.users };
+      const remaining: PrefRecord = {
+        ...(record.model !== undefined ? { model: record.model } : {}),
+        ...(record.footer !== undefined ? { footer: record.footer } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      if (
+        remaining.model === undefined &&
+        remaining.footer === undefined
+      ) {
+        delete nextUsers[userId];
+      } else {
+        nextUsers[userId] = remaining;
+      }
+      this.users = nextUsers;
       await this.persist();
       return true;
     });

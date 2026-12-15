@@ -29,6 +29,25 @@ export function logError(message: string, ...args: unknown[]): void {
   console.error(line(message, args));
 }
 
+/** Redacted text for an unhandled promise rejection (never an unredacted value). */
+export function formatUnhandledRejection(reason: unknown): string {
+  return `unhandledRejection: ${redact(reason)}`;
+}
+
+/**
+ * Install a process-level unhandledRejection handler that logs through
+ * redact() instead of letting Node print an unredacted stack/trace and exit.
+ */
+export function installUnhandledRejectionHandler(
+  writeError: (message: string) => void = logError,
+): () => void {
+  const handler = (reason: unknown): void => {
+    writeError(formatUnhandledRejection(reason));
+  };
+  process.on("unhandledRejection", handler);
+  return () => process.off("unhandledRejection", handler);
+}
+
 const SEVERITY: Record<string, number> = {
   error: 0,
   warn: 1,

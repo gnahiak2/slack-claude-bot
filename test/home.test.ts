@@ -4,8 +4,12 @@ import assert from "node:assert/strict";
 import { buildModelPolicy } from "../src/models.ts";
 import { emptyTotals } from "../src/usage.ts";
 import {
+  HOME_CONNECTOR_ADD_ACTION_ID,
+  HOME_CONNECTOR_REMOVE_ACTION_ID,
+  HOME_CONNECTOR_TOGGLE_ACTION_ID,
   HOME_CONNECT_ACTION_ID,
   HOME_DISCONNECT_ACTION_ID,
+  HOME_EFFORT_SELECT_ACTION_ID,
   HOME_MODEL_SELECT_ACTION_ID,
   HOME_RESET_ACTION_ID,
   HOME_STATS_SELECT_ACTION_ID,
@@ -380,4 +384,222 @@ test("home: without usage the section is simply absent", () => {
   const text = json(homeView(state({ state: "not_connected" })));
   assert.equal(text.includes("*Usage*"), false);
   assert.equal(text.includes(HOME_STATS_SELECT_ACTION_ID), false);
+});
+
+// ---------------------------------------------------------------------------
+// Memory and scheduled tasks sections
+// ---------------------------------------------------------------------------
+
+import {
+  HOME_MEMORY_CLEAR_ACTION_ID,
+  HOME_MEMORY_DELETE_ACTION_ID,
+  HOME_SCHEDULE_DELETE_ACTION_ID,
+  HOME_SCHEDULE_PAUSE_ACTION_ID,
+  HOME_SCHEDULE_RESUME_ACTION_ID,
+} from "../src/home.ts";
+
+test("home: memory section lists personal notes with delete and a confirmed clear", () => {
+  const blocks = homeView(
+    state(
+      { state: "not_connected" },
+      {
+        memory: {
+          personal: [
+            {
+              id: "note-1",
+              text: "likes tea",
+              createdAt: "2026-01-01T00:00:00.000Z",
+              createdBy: "U1",
+            },
+          ],
+          unreadable: 1,
+        },
+      },
+    ),
+  ) as Array<Record<string, unknown>>;
+  const text = json(blocks);
+  assert.ok(text.includes("*Memory*"));
+  assert.ok(text.includes("1 personal note(s)"));
+  assert.ok(text.includes("likes tea"));
+  assert.ok(text.includes("1 note(s) could not be decrypted"));
+
+  const elements = blocks
+    .flatMap((block) => (block.elements ?? []) as Array<Record<string, unknown>>);
+  const deleteButton = blocks
+    .flatMap((block) => {
+      const own = (block.elements ?? []) as Array<Record<string, unknown>>;
+      const accessory = block.accessory as Record<string, unknown> | undefined;
+      return accessory ? [...own, accessory] : own;
+    })
+    .find((element) => element.action_id === HOME_MEMORY_DELETE_ACTION_ID);
+  assert.ok(deleteButton);
+  assert.equal(deleteButton.value, "note-1");
+
+  const clear = elements.find((element) => element.action_id === HOME_MEMORY_CLEAR_ACTION_ID);
+  assert.ok(clear);
+  assert.ok(
+    (clear.confirm as { title?: { text?: string } }).title?.text === "Clear personal notes?",
+  );
+});
+
+test("home: scheduled tasks section has pause/resume and delete with ownership-safe ids", () => {
+  const enabled = {
+    id: "s1",
+    ownerUserId: "U1",
+    channel: "C1",
+    threadTs: null,
+    prompt: "daily deploy check",
+    spec: { kind: "daily", time: "09:00" },
+    timezone: "UTC",
+    enabled: true,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    nextRunAt: "2026-01-02T09:00:00.000Z",
+    lastRunAt: null,
+    lastStatus: null,
+    consecutiveFailures: 0,
+  } as const;
+  const paused = {
+    ...enabled,
+    id: "s2",
+    enabled: false,
+  };
+
+  const blocks = homeView(
+    state({ state: "not_connected" }, { schedules: [enabled, paused] }),
+  ) as Array<Record<string, unknown>>;
+  const text = json(blocks);
+  assert.ok(text.includes("*Scheduled tasks*"));
+  assert.ok(text.includes("2 task(s)"));
+  assert.ok(text.includes("daily deploy check"));
+  assert.ok(text.includes("paused"));
+
+  const allElements = blocks.flatMap(
+    (block) => (block.elements ?? []) as Array<Record<string, unknown>>,
+  );
+  const pause = allElements.find((e) => e.action_id === HOME_SCHEDULE_PAUSE_ACTION_ID);
+  const resume = allElements.find((e) => e.action_id === HOME_SCHEDULE_RESUME_ACTION_ID);
+  const deletes = allElements.filter(
+    (e) => e.action_id === HOME_SCHEDULE_DELETE_ACTION_ID,
+  );
+  assert.equal(pause?.value, "s1");
+  assert.equal(resume?.value, "s2");
+  assert.deepEqual(deletes.map((e) => e.value), ["s1", "s2"]);
+  const deleteConfirm = deletes[0]?.confirm as
+    | { title?: { text?: string }; text?: { text?: string } }
+    | undefined;
+  assert.equal(deleteConfirm?.title?.text, "Delete scheduled task?");
+  assert.equal(
+    deleteConfirm?.text?.text,
+    "This deletes this scheduled task. It cannot be undone.",
+  );
+});
+
+test("home: help lists !help, !memory and !tasks", () => {
+  const text = json(homeView(state({ state: "not_connected" })));
+  for (const command of ["!help", "!memory", "!tasks", "!stats", "!stop"]) {
+    assert.ok(text.includes(command), command);
+  }
+});
+
+test("home: effort selector shows current level and allows default and all levels", () => {
+  const blocks = homeView(
+    state(
+      { state: "not_connected" },
+      { effort: { current: "high", usingDefault: false } },
+    ),
+  );
+  const text = json(blocks);
+  assert.ok(text.includes("Effort"));
+  assert.ok(text.includes("High"));
+  assert.ok(text.includes(HOME_EFFORT_SELECT_ACTION_ID));
+  const action = (blocks as Array<Record<string, unknown>>).find(
+    (block) => block.type === "actions" && JSON.stringify(block).includes(HOME_EFFORT_SELECT_ACTION_ID),
+  ) as { elements?: Array<{ options?: Array<{ value?: string }> }> } | undefined;
+  assert.deepEqual(
+    action?.elements?.[0]?.options?.map((option) => option.value),
+    ["default", "low", "medium", "high", "xhigh", "max"],
+  );
+  const usingDefault = json(
+    homeView(state({ state: "not_connected" }, { effort: { current: null, usingDefault: true } })),
+  );
+  assert.ok(usingDefault.includes("Default (default)"));
+});
+
+test("home: connectors section lists masked connectors with enable/disable/remove/add controls", () => {
+  const connectors = [
+    {
+      id: "id-1",
+      name: "linear",
+      transport: "http" as const,
+      url: "https://mcp.linear.app/[redacted]",
+      authHeader: { name: "Authorization", maskedValue: "[redacted]" },
+      enabled: true,
+      readable: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      id: "id-2",
+      name: "notion",
+      transport: "sse" as const,
+      url: "https://mcp.notion.com/[redacted]",
+      authHeader: null,
+      enabled: false,
+      readable: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  ];
+  const blocks = homeView(state({ state: "not_connected" }, { connectors }));
+  const text = json(blocks);
+  assert.ok(text.includes("linear"));
+  assert.ok(text.includes("notion"));
+  assert.ok(text.includes("[redacted]"));
+  assert.ok(text.includes(HOME_CONNECTOR_ADD_ACTION_ID));
+  assert.ok(text.includes(HOME_CONNECTOR_TOGGLE_ACTION_ID));
+  assert.ok(text.includes(HOME_CONNECTOR_REMOVE_ACTION_ID));
+  assert.ok(!text.includes("secret-token"));
+});
+
+test("home: never exceeds Slack's 100 block limit even with lots of data", () => {
+  const memory = {
+    personal: Array.from({ length: 20 }, (_, index) => ({
+      id: `m${index}`,
+      text: `note ${index}`,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      author: "U1",
+    })),
+    unreadable: 0,
+  };
+  const schedules = Array.from({ length: 20 }, (_, index) => ({
+    id: `s${index}`,
+    ownerUserId: "U1",
+    channel: "C1",
+    prompt: `prompt ${index}`,
+    spec: { kind: "daily" as const, time: "09:00" },
+    timezone: "UTC",
+    enabled: true,
+    nextRunAt: "2026-01-02T09:00:00.000Z",
+    lastRunAt: null,
+    failureCount: 0,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  }));
+  const blocks = homeView(
+    state(
+      { state: "not_connected" },
+      {
+        memory,
+        schedules: schedules as never,
+        usage: {
+          rows: [],
+          topModel: null,
+          daily: [1, 2, 3, 4, 5, 6, 7],
+          footer: "compact",
+          usingDefault: true,
+        },
+      },
+    ),
+  );
+  assert.ok(blocks.length <= 100);
 });

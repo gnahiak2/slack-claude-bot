@@ -126,3 +126,98 @@ test("!stats near misses are ordinary prompts", () => {
     argument: "on please",
   });
 });
+
+test("!help, !memory and !tasks are commands with their own arguments", () => {
+  assert.deepEqual(parseBangCommand("!help"), { kind: "help" });
+  assert.deepEqual(parseBangCommand("  !HELP "), { kind: "help" });
+  assert.deepEqual(parseBangCommand("<@U0BOT> !help", BOT), { kind: "help" });
+  assert.equal(parseBangCommand("!help me"), null);
+
+  assert.deepEqual(parseBangCommand("!memory"), { kind: "memory", argument: "" });
+  assert.deepEqual(parseBangCommand("!memory channel"), {
+    kind: "memory",
+    argument: "channel",
+  });
+  assert.deepEqual(parseBangCommand("!memory forget abc-123"), {
+    kind: "memory",
+    argument: "forget abc-123",
+  });
+  assert.deepEqual(parseBangCommand("!memory clear"), {
+    kind: "memory",
+    argument: "clear",
+  });
+  assert.deepEqual(parseBangCommand("!memory channel", BOT), {
+    kind: "memory",
+    argument: "channel",
+  });
+  assert.equal(parseBangCommand("!memories"), null);
+  assert.equal(parseBangCommand("tell me !memory"), null);
+
+  assert.deepEqual(parseBangCommand("!tasks"), { kind: "tasks", argument: "" });
+  assert.deepEqual(parseBangCommand("!tasks pause s1"), {
+    kind: "tasks",
+    argument: "pause s1",
+  });
+  assert.deepEqual(parseBangCommand("!tasks resume s1"), {
+    kind: "tasks",
+    argument: "resume s1",
+  });
+  assert.deepEqual(parseBangCommand("!tasks delete s1"), {
+    kind: "tasks",
+    argument: "delete s1",
+  });
+  assert.equal(parseBangCommand("!task"), null);
+  assert.equal(parseBangCommand("show !tasks"), null);
+});
+
+test("!effort, !configure, !mute/!unmute, !budget and session commands parse", () => {
+  assert.deepEqual(parseBangCommand("!effort"), { kind: "effort", argument: "" });
+  assert.deepEqual(parseBangCommand("!effort xhigh"), { kind: "effort", argument: "xhigh" });
+  assert.deepEqual(parseBangCommand("!effort default"), { kind: "effort", argument: "default" });
+  assert.equal(parseBangCommand("!efforts high"), null);
+
+  assert.deepEqual(parseBangCommand("!configure"), { kind: "configure" });
+  assert.equal(parseBangCommand("!configure please"), null);
+  assert.deepEqual(parseBangCommand("!mute"), { kind: "mute" });
+  assert.deepEqual(parseBangCommand("!unmute"), { kind: "unmute" });
+  assert.equal(parseBangCommand("!muted"), null);
+
+  assert.deepEqual(parseBangCommand("!budget"), { kind: "budget", argument: "" });
+  assert.deepEqual(parseBangCommand("!budget 20"), { kind: "budget", argument: "20" });
+  assert.deepEqual(parseBangCommand("!budget off"), { kind: "budget", argument: "off" });
+
+  assert.deepEqual(parseBangCommand("!status"), { kind: "status" });
+  assert.deepEqual(parseBangCommand("!restart"), { kind: "restart" });
+  assert.equal(parseBangCommand("!restarts"), null);
+  assert.deepEqual(parseBangCommand("!fork do the next step"), {
+    kind: "fork",
+    argument: "do the next step",
+  });
+  assert.deepEqual(parseBangCommand("!fork"), { kind: "fork", argument: "" });
+});
+
+test("connectors, skills, knowledge and research commands parse", () => {
+  assert.deepEqual(parseBangCommand("!connectors"), { kind: "connectors", argument: "" });
+  assert.deepEqual(parseBangCommand("!connectors enable linear"), {
+    kind: "connectors",
+    argument: "enable linear",
+  });
+  assert.deepEqual(parseBangCommand("!skills"), { kind: "skills" });
+  assert.equal(parseBangCommand("!skill"), null);
+  assert.deepEqual(parseBangCommand("!knowledge add"), {
+    kind: "knowledge",
+    argument: "add",
+  });
+  assert.deepEqual(parseBangCommand("!knowledge remove abc"), {
+    kind: "knowledge",
+    argument: "remove abc",
+  });
+  assert.deepEqual(parseBangCommand("!research what changed in 2026"), {
+    kind: "research",
+    argument: "what changed in 2026",
+  });
+  assert.deepEqual(parseBangCommand("<@U0BOT> !research why", BOT), {
+    kind: "research",
+    argument: "why",
+  });
+});

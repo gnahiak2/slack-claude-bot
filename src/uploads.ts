@@ -1,17 +1,19 @@
-import { constants, promises as fs } from "node:fs";
-import path from "node:path";
+import { putUploadAsAgent } from "./privileges.js";
 
 /**
  * Slack file uploads.
  *
- * The bot is root and the workspace belongs to the user's agent uid, so this
- * module is written (and unit-tested) with an attacker in mind:
+ * The bot is root and the workspace belongs to the user's agent uid, which can
+ * rename and replace anything inside it at any moment. So the bot never writes
+ * there itself:
  *
  *   - names are sanitized: no separators, no "..", no control characters
- *   - the per-message directory is created with mkdir() (fails if it exists)
- *   - files are opened O_CREAT|O_EXCL|O_NOFOLLOW, so a pre-planted symlink or
- *     hardlink at the destination makes the write fail instead of following it
- *   - the bot never follows a symlink while writing or chowning
+ *   - each file is downloaded into memory (size-capped) and handed to a short
+ *     helper that runs as the user's own uid (privileges.runAsAgent), with the
+ *     bytes on stdin; the helper creates uploads/<ts>/ as ordinary user-owned
+ *     directories and opens the file O_CREAT|O_EXCL|O_NOFOLLOW
+ *   - root performs no path-based mkdir, write, chown or chmod beneath the
+ *     workspace, so there is no window to redirect it with a symlink
  */
 
 export const MAX_FILES_PER_MESSAGE = 10;
@@ -95,69 +97,6 @@ export function isSafeSlackTs(ts: string): boolean {
   return /^[0-9]{1,20}\.[0-9]{1,10}$/.test(ts);
 }
 
-/**
- * Create `<uploadsRoot>/<ts>` exactly once. Returns the directory. Throws when
- * it already exists, is not a directory, or is not owned by this process.
- */
-export async function createUploadDir(
-  uploadsRoot: string,
-  ts: string,
-): Promise<string> {
-  if (!isSafeSlackTs(ts)) throw new Error("Invalid message timestamp");
-
-  const dir = path.join(uploadsRoot, ts);
-
-  // Non-recursive: fails with EEXIST, never reuses (or follows) an existing path.
-  await fs.mkdir(dir, { mode: 0o700 });
-
-  const info = await fs.lstat(dir);
-  if (!info.isDirectory() || info.isSymbolicLink()) {
-    throw new Error("Upload path is not a real directory");
-  }
-  const uid = typeof process.getuid === "function" ? process.getuid() : null;
-  if (uid !== null && info.uid !== uid) {
-    throw new Error("Upload directory is not owned by this process");
-  }
-
-  return dir;
-}
-
-/**
- * Write `data` to `dir/name` without ever following an existing symlink.
- * Returns the absolute path.
- */
-export async function safeWriteFile(
-  dir: string,
-  name: string,
-  data: Buffer,
-  mode = 0o600,
-): Promise<string> {
-  const safeName = sanitizeFilename(name);
-  const target = path.join(dir, safeName);
-
-  if (path.dirname(target) !== dir) {
-    throw new Error("Refusing to write outside the upload directory");
-  }
-
-  const flags =
-    constants.O_WRONLY |
-    constants.O_CREAT |
-    constants.O_EXCL |
-    (constants.O_NOFOLLOW ?? 0);
-
-  // O_EXCL|O_NOFOLLOW: a symlink or pre-existing file makes this fail.
-  const handle = await fs.open(target, flags, mode);
-  try {
-    await handle.writeFile(data);
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-
-  await fs.chmod(target, mode).catch(() => undefined);
-  return target;
-}
-
 function isSlackHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   return host === "slack.com" || host.endsWith(".slack.com");
@@ -232,6 +171,8 @@ export interface SavedUpload {
   relPath: string;
   mimetype: string;
   size: number;
+  /** The downloaded bytes, kept only in memory for promptContent inline blocks. */
+  data?: Buffer;
 }
 
 export interface CollectUploadsOptions {
@@ -241,10 +182,14 @@ export interface CollectUploadsOptions {
   ts: string;
   files: SlackFileLike[];
   token: string;
-  /** uid/gid the downloaded files are handed to. */
+  /** Agent uid the files are written as (via the helper, never by root). */
   uid: number;
   maxFiles?: number;
   maxBytes?: number;
+  /** Test seam: replaces the network download. */
+  download?: (url: string, token: string, maxBytes: number) => Promise<Buffer>;
+  /** Called with the underlying error when a file could not be written. */
+  onWriteError?: (err: unknown) => void;
 }
 
 export interface CollectUploadsResult {
@@ -256,9 +201,9 @@ export interface CollectUploadsResult {
 /**
  * Download the files of one Slack message into `<workspace>/uploads/<ts>/`.
  *
- * `ensureAgentDirs()` created the bot-owned `<workspace>/uploads` directory;
- * this adds a fresh per-message child and hands both it and the files to the
- * agent uid (files 0600, directory `<uid>:0` 0710 so only that uid can enter).
+ * Each file is fetched into memory (capped), then written by the per-user
+ * helper as the agent uid. The resulting directories and files belong to that
+ * uid (directories 0700, files 0600), so the agent can read and manage them.
  */
 export async function collectUploads(
   options: CollectUploadsOptions,
@@ -277,85 +222,63 @@ export async function collectUploads(
     );
   }
 
-  const uploadsRoot = path.join(options.workspaceDir, "uploads");
-
-  // The agent owns the workspace and could have renamed uploads/ between
-  // ensureAgentDirs() and now; never follow whatever is there.
-  const uploadsInfo = await fs.lstat(uploadsRoot);
-  const selfUid = typeof process.getuid === "function" ? process.getuid() : null;
-  if (
-    !uploadsInfo.isDirectory() ||
-    uploadsInfo.isSymbolicLink() ||
-    (selfUid !== null && uploadsInfo.uid !== selfUid)
-  ) {
-    throw new Error("Refusing to use an unexpected uploads directory");
-  }
-
-  const dir = await createUploadDir(uploadsRoot, options.ts);
   const taken = new Set<string>();
 
-  try {
-    for (const file of selected) {
-      const label = file.name ?? file.title ?? file.id ?? "file";
-      const size = typeof file.size === "number" ? file.size : 0;
+  for (const file of selected) {
+    const label = file.name ?? file.title ?? file.id ?? "file";
+    const size = typeof file.size === "number" ? file.size : 0;
 
-      if (size > maxBytes) {
-        notes.push(
-          `Skipped "${sanitizeFilename(label)}": ${formatBytes(size)} is over the ${formatBytes(maxBytes)} limit.`,
-        );
-        continue;
-      }
+    if (size > maxBytes) {
+      notes.push(
+        `Skipped "${sanitizeFilename(label)}": ${formatBytes(size)} is over the ${formatBytes(maxBytes)} limit.`,
+      );
+      continue;
+    }
 
-      const url = file.url_private_download ?? file.url_private;
-      if (!url) {
-        notes.push(`Skipped "${sanitizeFilename(label)}": Slack sent no download URL.`);
-        continue;
-      }
+    const url = file.url_private_download ?? file.url_private;
+    if (!url) {
+      notes.push(`Skipped "${sanitizeFilename(label)}": Slack sent no download URL.`);
+      continue;
+    }
 
-      let data: Buffer;
-      try {
-        data = await downloadSlackFile(url, options.token, maxBytes);
-      } catch (err) {
-        notes.push(
-          `Skipped "${sanitizeFilename(label)}": ${describeDownloadError(err)}.`,
-        );
-        continue;
-      }
+    let data: Buffer;
+    try {
+      data = await (options.download ?? downloadSlackFile)(url, options.token, maxBytes);
+    } catch (err) {
+      notes.push(
+        `Skipped "${sanitizeFilename(label)}": ${describeDownloadError(err)}.`,
+      );
+      continue;
+    }
 
-      if (data.byteLength > maxBytes) {
-        notes.push(
-          `Skipped "${sanitizeFilename(label)}": over the ${formatBytes(maxBytes)} limit.`,
-        );
-        continue;
-      }
+    if (data.byteLength > maxBytes) {
+      notes.push(
+        `Skipped "${sanitizeFilename(label)}": over the ${formatBytes(maxBytes)} limit.`,
+      );
+      continue;
+    }
 
-      const name = uniqueFilename(sanitizeFilename(label), taken);
-      let target: string;
-      try {
-        target = await safeWriteFile(dir, name, data, 0o600);
-      } catch {
-        notes.push(`Skipped "${name}": the upload directory was not writable.`);
-        continue;
-      }
-
-      if (typeof process.getuid === "function" && process.getuid() === 0) {
-        await fs.lchown(target, options.uid, options.uid).catch(() => undefined);
-      }
-
-      saved.push({
-        relPath: `uploads/${options.ts}/${name}`,
-        mimetype: file.mimetype ?? "application/octet-stream",
-        size: data.byteLength,
+    const name = uniqueFilename(sanitizeFilename(label), taken);
+    try {
+      await putUploadAsAgent({
+        uid: options.uid,
+        workspaceDir: options.workspaceDir,
+        ts: options.ts,
+        name,
+        data,
       });
+    } catch (err) {
+      options.onWriteError?.(err);
+      notes.push(`Skipped "${name}": it could not be saved to your workspace.`);
+      continue;
     }
-  } finally {
-    // Hand only the finished directory to the user; the bot cannot write into
-    // it afterwards (that is intentional). chmod comes before chown: afterwards
-    // the bot no longer owns it (and has no CAP_FOWNER).
-    if (typeof process.getuid === "function" && process.getuid() === 0) {
-      await fs.chmod(dir, 0o710).catch(() => undefined);
-      await fs.lchown(dir, options.uid, 0).catch(() => undefined);
-    }
+
+    saved.push({
+      relPath: `uploads/${options.ts}/${name}`,
+      mimetype: file.mimetype ?? "application/octet-stream",
+      size: data.byteLength,
+      data,
+    });
   }
 
   return { saved, notes };

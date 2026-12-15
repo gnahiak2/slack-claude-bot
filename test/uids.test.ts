@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { CorruptStoreError } from "../src/store.ts";
 import { AGENT_UID_BASE, AGENT_UID_MAX, UidStore, isValidAgentUid } from "../src/uids.ts";
 
 async function tempDir(): Promise<string> {
@@ -77,14 +78,14 @@ test("uid allocation: a rewound counter cannot hand out a used uid", async () =>
   assert.notEqual(next, AGENT_UID_BASE + 7);
 });
 
-test("uid allocation: corrupt files fall back to the base", async () => {
+test("uid allocation: a corrupt file refuses to start (uids must never be reissued)", async () => {
   const dir = await tempDir();
   const file = path.join(dir, "uids.json");
   await fs.writeFile(file, "not json at all");
 
   const store = new UidStore(file);
-  await store.init();
-  assert.equal(await store.uidFor("U1"), AGENT_UID_BASE);
+  await assert.rejects(store.init(), CorruptStoreError);
+  assert.equal(await fs.readFile(file, "utf8"), "not json at all");
 });
 
 test("uid validation rejects system and out-of-range ids", () => {
