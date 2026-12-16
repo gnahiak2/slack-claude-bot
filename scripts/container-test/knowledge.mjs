@@ -15,6 +15,8 @@ import {
 } from "node:fs";
 import path from "node:path";
 
+import { setprivFlags } from "./caps.mjs";
+
 const { prepareRuntimeDirs, ensureAgentDirs } = await import("/app/dist/privileges.js");
 const {
   KnowledgeStore,
@@ -32,10 +34,7 @@ function check(name, ok, detail = "") {
   results.push(Boolean(ok));
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
 }
-const SETPRIV = (uid) => [
-  `--reuid=${uid}`, `--regid=${uid}`, "--clear-groups", "--inh-caps=-all",
-  "--bounding-set=-all", "--no-new-privs", "--",
-];
+const SETPRIV = setprivFlags;
 function probe(uid, cmd, p) {
   const r = spawnSync("setpriv", [...SETPRIV(uid), "node", "/test/probe.mjs", cmd, p], {
     encoding: "utf8",

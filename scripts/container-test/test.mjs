@@ -7,6 +7,8 @@ import { createHash } from "node:crypto";
 import { chownSync, chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+import { setprivFlags } from "./caps.mjs";
+
 const { prepareRuntimeDirs, ensureAgentDirs } = await import("/app/dist/privileges.js");
 const { collectUploads } = await import("/app/dist/uploads.js");
 
@@ -25,10 +27,7 @@ globalThis.fetch = async (url) => {
   return new Response(body, { status: 200, headers: { "content-length": String(body.length) } });
 };
 
-const SETPRIV = (uid) => [
-  `--reuid=${uid}`, `--regid=${uid}`, "--clear-groups", "--inh-caps=-all",
-  "--bounding-set=-all", "--no-new-privs", "--",
-];
+const SETPRIV = setprivFlags;
 function asUid(uid, ...argv) {
   const r = spawnSync("setpriv", [...SETPRIV(uid), "node", ...argv], { encoding: "utf8", env: { PATH: process.env.PATH } });
   return r;

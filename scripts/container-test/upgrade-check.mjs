@@ -4,6 +4,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, lstatSync } from "node:fs";
 import path from "node:path";
 
+import { setprivFlags } from "./caps.mjs";
+
 const { prepareRuntimeDirs } = await import("/app/dist/privileges.js");
 const { parseKeysFile } = await import("/app/dist/keys.js");
 const { UserStore, SessionStore } = await import("/app/dist/store.js");
@@ -24,13 +26,7 @@ function probe(uid, target) {
   const child = spawnSync(
     "setpriv",
     [
-      `--reuid=${uid}`,
-      `--regid=${uid}`,
-      "--clear-groups",
-      "--inh-caps=-all",
-      "--bounding-set=-all",
-      "--no-new-privs",
-      "--",
+      ...setprivFlags(uid),
       process.execPath,
       "/test/upgrade-probe.mjs",
       target,

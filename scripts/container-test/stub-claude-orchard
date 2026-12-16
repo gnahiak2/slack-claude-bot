@@ -1,0 +1,16 @@
+#!/bin/sh
+# Stub for the bundled Claude CLI, mounted over the real binary by the Orchard
+# launcher test. It records the uid, groups, capabilities and RLIMIT_NPROC the
+# wrapper gave it, so the test can prove the privilege drop without calling
+# Anthropic.
+umask 022
+{
+    echo "uid=$(id -u)"
+    echo "gid=$(id -g)"
+    echo "groups=$(id -G)"
+    grep -E '^(CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs|Groups):' /proc/self/status
+    grep -E '^Max processes' /proc/self/limits
+    echo "source_commit=${SOURCE_COMMIT-}"
+} > /tmp/orchard-observation.txt
+chmod 0644 /tmp/orchard-observation.txt
+exit 0

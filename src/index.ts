@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 import { publicErrorText } from "./agent.js";
+import { currentProcessHasSetpcap } from "./agentCaps.js";
 import {
   ALWAYS_ACTION_ID,
   APPROVE_ACTION_ID,
@@ -161,6 +162,12 @@ async function main(): Promise<void> {
     shutdownWaitMs,
     commit,
   } = parseRuntimeConfig(process.env);
+
+  log(
+    currentProcessHasSetpcap()
+      ? "privileges: CAP_SETPCAP available; agent processes drop the capability bounding set"
+      : "privileges: CAP_SETPCAP unavailable; agent processes keep the container's capability bounding set",
+  );
 
   const secrets = await loadRuntimeSecrets({ log });
   const slackBotToken = secrets.slackBotToken;
