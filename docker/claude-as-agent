@@ -14,8 +14,15 @@
 #     config dir, because those are owned by *their* uid with mode 0710/0700;
 #   - umask 077 makes everything it creates private by default.
 #
-# `--bounding-set=-all` needs CAP_SETPCAP in the calling process; without it
-# setpriv succeeds but silently leaves the bounding set untouched.
+# `--bounding-set=-all` needs CAP_SETPCAP in the calling process. Without it
+# setpriv fails with EPERM instead of silently leaving the bounding set
+# untouched, so this launcher reads CapEff (bit 8) from /proc/self/status and
+# omits only that one flag when CAP_SETPCAP is not granted. Orchard's pod
+# security context does not grant it. If the file cannot be read or parsed the
+# flag is kept (fail closed).
+#
+# Each agent also gets RLIMIT_NPROC=512 (soft and hard), set by prlimit before
+# the uid switch, so one user's fork bomb cannot exhaust the host.
 #
 # This file is installed as /usr/local/bin/claude-as-agent, root-owned 0755.
 set -eu
@@ -51,11 +58,35 @@ if [ -z "$BIN" ]; then
     exit 127
 fi
 
-exec setpriv \
+# Drop the bounding set only when CAP_SETPCAP (bit 8, 0x100) is in CapEff.
+# Keeping it when the status file is unreadable or malformed is fail closed.
+BOUNDING_SET="--bounding-set=-all"
+CAP_EFF="$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status 2>/dev/null | head -n 1)"
+case "$CAP_EFF" in
+    ""|*[!0-9a-fA-F]*) ;;
+    *)
+        TRIMMED="${CAP_EFF#"${CAP_EFF%%[!0]*}"}"
+        case "${#TRIMMED}" in
+            0|1|2) BOUNDING_SET="" ;;
+            *)
+                LAST3="${CAP_EFF#"${CAP_EFF%???}"}"
+                if [ $((0x$LAST3 & 0x100)) -ne 0 ]; then
+                    BOUNDING_SET="--bounding-set=-all"
+                else
+                    BOUNDING_SET=""
+                fi
+                ;;
+        esac
+        ;;
+esac
+
+# The empty expansion of BOUNDING_SET is intentional: it contributes no
+# argument when the bounding-set drop is not available.
+exec /usr/bin/prlimit --nproc=512:512 -- setpriv \
     --reuid="$U" \
     --regid="$U" \
     --clear-groups \
     --inh-caps=-all \
-    --bounding-set=-all \
+    $BOUNDING_SET \
     --no-new-privs \
     -- sh -c 'umask 077; exec "$0" "$@"' "$BIN" "$@"

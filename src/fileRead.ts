@@ -22,6 +22,8 @@ import { existsSync } from "node:fs";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 
+import { setprivCapabilityArgs } from "./agentCaps.js";
+
 /** Slack accepts 25 MB uploads on most plans; the read is capped here too. */
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 /** Installed by the base image (util-linux), same binary the agent wrapper uses. */
@@ -198,8 +200,7 @@ function readAsUid(input: ReadTarget & { uid: number }): Promise<FileReadResult>
         `--reuid=${input.uid}`,
         `--regid=${input.uid}`,
         "--clear-groups",
-        "--inh-caps=-all",
-        "--bounding-set=-all",
+        ...setprivCapabilityArgs(),
         "--no-new-privs",
         "--",
         process.execPath,

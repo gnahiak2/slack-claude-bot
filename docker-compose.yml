@@ -58,7 +58,8 @@ services:
     #   SETUID, SETGID  - become the Slack user's uid, clear supplementary groups
     #   CHOWN           - hand workspaces/<id> and agent-state/<uid> to that uid
     #   SETPCAP         - needed to drop the agent's capability bounding set;
-    #                     `setpriv --bounding-set=-all` is a silent no-op without it
+    #                     setpriv fails without it, so under a platform that does
+    #                     not grant it the launcher omits only that one flag
     user: "0:0"
     security_opt:
       - no-new-privileges:true

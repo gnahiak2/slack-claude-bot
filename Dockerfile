@@ -42,6 +42,7 @@ RUN apt-get update \
         git \
         libstdc++6 \
         util-linux \
+        tini \
         python3 \
         python3-pip \
     && rm -rf /var/lib/apt/lists/*
@@ -106,5 +107,18 @@ RUN chmod 0755 /usr/local/bin/claude-as-agent \
     && AGENT_UID=20000 /usr/local/bin/claude-as-agent --version
 
 # The bot itself runs as root so it can hand per-user directories to their uids;
-# docker-compose drops every capability except SETUID/SETGID/SETPCAP/CHOWN.
+# compose/Orchard drop every capability except the ones the bot needs.
+#
+# Orchard passes the deployed commit as the build arg GIT_SHA. Keep these last
+# so a changing commit does not invalidate the expensive layers above. An unset
+# or invalid value stays empty/invalid, which the bot treats as "no commit"; a
+# runtime SOURCE_COMMIT (compose/Coolify) overrides the image ENV. It is not on
+# the agent environment allowlist, so agents never inherit it.
+ARG GIT_SHA
+ENV SOURCE_COMMIT=$GIT_SHA
+
+# tini reaps orphaned agent processes and forwards signals to node. It also
+# composes cleanly with compose's init: true (docker-init is PID 1, tini is its
+# child, and signals still reach node).
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "dist/index.js"]

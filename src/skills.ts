@@ -23,6 +23,7 @@ import path from "node:path";
 
 import type { SdkPluginConfig } from "@anthropic-ai/claude-agent-sdk";
 
+import { setprivCapabilityArgs } from "./agentCaps.js";
 import {
   MODEL_DEFAULT_KEYWORD,
   matchAllowedModel,
@@ -398,8 +399,7 @@ export async function listUserSkills(args: {
         `--reuid=${args.uid}`,
         `--regid=${args.uid}`,
         "--clear-groups",
-        "--inh-caps=-all",
-        "--bounding-set=-all",
+        ...setprivCapabilityArgs(),
         "--no-new-privs",
         "--",
         process.execPath,

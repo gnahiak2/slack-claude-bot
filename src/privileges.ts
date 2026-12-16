@@ -12,6 +12,7 @@ import {
   prepareWorkspace,
   putUpload,
 } from "./agentFsOps.js";
+import { setprivCapabilityArgs } from "./agentCaps.js";
 import { isValidAgentUid } from "./uids.js";
 
 /**
@@ -185,14 +186,13 @@ const HELPER_TIMEOUT_MS = 30_000;
 const HELPER_PATH_ENV = "/usr/local/bin:/usr/bin:/bin";
 
 /** setpriv arguments: the same privilege drop as docker/claude-as-agent. */
-export function agentSetprivArgs(uid: number): string[] {
+export function agentSetprivArgs(uid: number, canDropBoundingSet?: boolean): string[] {
   if (!isValidAgentUid(uid)) throw new Error(`Refusing invalid agent uid ${uid}`);
   return [
     `--reuid=${uid}`,
     `--regid=${uid}`,
     "--clear-groups",
-    "--inh-caps=-all",
-    "--bounding-set=-all",
+    ...setprivCapabilityArgs(canDropBoundingSet),
     "--no-new-privs",
     "--",
   ];

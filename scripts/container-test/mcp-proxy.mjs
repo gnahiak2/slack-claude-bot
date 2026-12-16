@@ -12,6 +12,8 @@ import { createServer } from "node:http";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
+import { setprivFlags } from "./caps.mjs";
+
 const { prepareRuntimeDirs, ensureAgentDirs } = await import("/app/dist/privileges.js");
 const { createSlackMcpProxy } = await import("/app/dist/slackMcpProxy.js");
 
@@ -158,13 +160,7 @@ check("tool output never contains the token", !text.includes(TOKEN), text.slice(
 const probe = spawnSync(
   "setpriv",
   [
-    `--reuid=${UID}`,
-    `--regid=${UID}`,
-    "--clear-groups",
-    "--inh-caps=-all",
-    "--bounding-set=-all",
-    "--no-new-privs",
-    "--",
+    ...setprivFlags(UID),
     process.execPath,
     "/test/mcp-agent-probe.mjs",
     path.join(WS, USER),

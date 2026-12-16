@@ -1619,16 +1619,23 @@ never be 0 or a system uid), finds the bundled CLI under
 `/app/node_modules/@anthropic-ai/claude-agent-sdk-linux-*/claude`, and does:
 
 ```sh
-exec setpriv --reuid="$AGENT_UID" --regid="$AGENT_UID" --clear-groups \
-     --inh-caps=-all --bounding-set=-all --no-new-privs -- \
+# BOUNDING_SET is --bounding-set=-all only when CapEff has CAP_SETPCAP (bit 8);
+# unreadable or unparseable status keeps it (fail closed).
+exec /usr/bin/prlimit --nproc=512:512 -- setpriv \
+     --reuid="$AGENT_UID" --regid="$AGENT_UID" --clear-groups \
+     --inh-caps=-all $BOUNDING_SET --no-new-privs -- \
      sh -c 'umask 077; exec "$0" "$@"' "$BIN" "$@"
 ```
 
-Empty groups matter: an agent must never inherit gid 0. That gives the agent's
-shell an empty capability set, so it cannot read the bot's `/proc/<pid>/environ`,
-list `/app/data`, or read another user's workspace. `SETPCAP` is in the bot's
-capability list purely because `setpriv --bounding-set=-all` silently does
-nothing without it.
+Empty groups matter: an agent must never inherit gid 0. The uid/gid switch,
+cleared groups, `--inh-caps=-all` and `--no-new-privs` are always there, so the
+agent's effective, permitted, inheritable and ambient capabilities are empty and
+it cannot read the bot's `/proc/<pid>/environ`, list `/app/data`, or read another
+user's workspace. `SETPCAP` is in the compose capability list because
+`setpriv --bounding-set=-all` needs it; without CAP_SETPCAP setpriv fails, so the
+wrapper omits only that flag. Orchard does not grant SETPCAP, which is one of the
+weaker points listed under [Deploy on Orchard](#deploy-on-orchard). Every agent
+also gets `RLIMIT_NPROC=512` (soft and hard) before the uid switch.
 
 ### Agent configuration
 
@@ -1931,20 +1938,56 @@ loads real b6f3a80 store files from `test/fixtures/b6f3a80/`.
 | Job | What it does |
 | --- | --- |
 | `test` | `npm ci`, the typecheck, the full test suite and the TypeScript build |
-| `container` | Builds the image once and runs the container suites against it: the upload race, the privilege layout and its migration, the channel-knowledge snapshots, the classifier sandbox and the Slack MCP token isolation. Then an upgrade and rollback against the release that is live before this push: the baseline image seeds throw-away volumes, this build reads and extends that data, and the baseline image reads what this build left behind. Both commit SHAs are printed. The baseline is the commit the public health route reports as live when that is a full SHA that git can place in `origin/production`'s history, and `origin/production` itself otherwise (with the reason logged). A startup only counts as passing when the bot reaches Slack and is refused there: the fatal `invalid_auth` line and exit code 1 are both required, so an early exit, a hang or a network failure fails the job |
+| `container` | Builds the image once and runs the container suites against it: the upload race, the privilege layout and its migration, the channel-knowledge snapshots, the classifier sandbox, the Slack MCP token isolation, the Orchard capability set and tini's signal/orphan handling. Then an upgrade and rollback against the release that is live before this push: the baseline image seeds throw-away volumes, this build reads and extends that data, and the baseline image reads what this build left behind. Both commit SHAs are printed. The baseline is the commit the public health route reports as live when that is a full SHA that git can place in `origin/production`'s history, and `origin/production` itself otherwise (with the reason logged). A startup only counts as passing when the bot reaches Slack and is refused there: the fatal `invalid_auth` line and exit code 1 are both required, so an early exit, a hang or a network failure fails the job |
 | `promote` | Only on a push to `main`, and only after `test` and `container` pass: fast-forwards the `production` branch |
 | `verify-deploy` | Only on a push to `main`, after `promote`: waits until the deployed commit answers from the public health route |
 
-Coolify deploys the `production` branch from `docker-compose.coolify.yml`, so a
-commit that fails `test` or `container` is never deployed. No job needs a
-secret: the container suites use fixed fake tokens and throw-away container
-names and volumes, and every action is pinned to a full commit SHA.
+Coolify deploys the `production` branch from `docker-compose.coolify.yml`, and
+Orchard auto-deploys the same branch from the `Dockerfile`, so a commit that
+fails `test` or `container` is never deployed. No job needs a secret: the
+container suites use fixed fake tokens and throw-away container names and
+volumes, and every action is pinned to a full commit SHA.
 
 A newer push to a pull request cancels the run it supersedes. A push to `main`
 never cancels a run that is already going, because each one is a deploy. GitHub
 keeps one waiting run per group, so when several pushes to `main` arrive while
 one is running, the waiting run is replaced by the newest commit, which contains
 the older one.
+
+### Deploy on Orchard
+
+Orchard builds the repository's `Dockerfile` directly; `docker-compose.yml` and
+`docker-compose.coolify.yml` remain supported for compose deployments.
+
+- **Build and runtime.** Build from `Dockerfile`, expose port `3000`, use the
+  recreate strategy and run one replica. Orchard passes `GIT_SHA` as a build
+  argument; the image turns it into `SOURCE_COMMIT`, which `/healthz` reports
+  when it is a full 40-character SHA. A runtime `SOURCE_COMMIT` still wins.
+- **Volumes (four).** `/app/data`, `/app/workspaces`, `/app/agent-state` and
+  `/run/secrets`.
+- **Secrets.** Put `slack_bot_token`, `slack_app_token` and `encryption_keys`
+  (and optionally `slack_client_secret`) in `/run/secrets` as root-owned `0600`
+  files inside a root-owned `0700` directory.
+- **Environment.** Set `SLACK_CLIENT_ID` and `SLACK_OAUTH_REDIRECT_URL` for
+  Slack's hosted-MCP callback; other optional settings come from `.env.example`.
+- **Deploys.** Orchard auto-deploys the `production` branch, which CI only
+  fast-forwards after `test` and `container` pass.
+
+Orchard's pod security context drops every capability and adds `SETUID`,
+`SETGID`, `CHOWN`, `FOWNER`, `DAC_OVERRIDE`, `SYS_CHROOT` and `NET_BIND_SERVICE`,
+sets `allowPrivilegeEscalation: false` and `seccompProfile: RuntimeDefault`, uses
+a writable root filesystem, runs no init process of its own and gives the pod
+30 seconds to stop. The image adds tini as its entrypoint to reap orphans and
+forward signals.
+
+What is weaker than the compose setup, honestly:
+
+- the bot keeps `DAC_OVERRIDE` and `FOWNER`, so its own process is less
+  restricted than under `docker-compose.yml`;
+- the root filesystem is writable instead of read-only;
+- `SETPCAP` is not granted, so the agents' capability bounding set is not
+  cleared (their effective, permitted, inheritable and ambient sets are still
+  empty and `NoNewPrivs` is set).
 
 ### How a deploy is verified
 
@@ -1955,7 +1998,7 @@ passes that file to every compose service, so `docker-compose.coolify.yml` needs
 no entry for it and does not have one. It must not list `SOURCE_COMMIT` under
 `environment:` either, because a `${SOURCE_COMMIT}` reference there would make
 Coolify create an application variable of that name and stop injecting the real
-commit. No build argument is needed: `SOURCE_COMMIT` is a
+commit. For Coolify no build argument is needed: `SOURCE_COMMIT` is a
 [predefined application variable](https://coolify.io/docs/applications/configuration/environment-variables)
 available in the container by default, so `Advanced → Build → Source commit
 availability` stays at "Runtime only" and the Docker build cache keeps working

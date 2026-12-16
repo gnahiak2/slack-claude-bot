@@ -9,6 +9,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
+import { setprivFlags } from "./caps.mjs";
+
 const { prepareRuntimeDirs, ensureAgentDirs } = await import("/app/dist/privileges.js");
 const { createAutoClassifier } = await import("/app/dist/participation.js");
 
@@ -69,13 +71,7 @@ check("classifier has no group list", value("Groups").replace(/\s+/g, "") === ""
 const walker = spawnSync(
   "setpriv",
   [
-    `--reuid=${uid}`,
-    `--regid=${uid}`,
-    "--clear-groups",
-    "--inh-caps=-all",
-    "--bounding-set=-all",
-    "--no-new-privs",
-    "--",
+    ...setprivFlags(uid),
     process.execPath,
     "/test/classifier-walk.mjs",
     path.join(WS, "UCLASSIFIER"),
