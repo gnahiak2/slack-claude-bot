@@ -2,7 +2,7 @@
  * Text commands typed in a conversation: `!help`, `!stop`, `!model`, `!effort`,
  * `!stats`, `!memory`, `!tasks`, `!configure`, `!mute`, `!unmute`,
  * `!connectors`, `!skills`, `!knowledge`, `!research`, `!status`, `!restart`,
- * `!fork` and `!budget`.
+ * `!fork`, `!budget` and `!facts` (also `workspace fact: <text>`).
  *
  * These are plain messages (not slash commands), so they can arrive as an
  * `app_mention` or as a `message` event. Both triggers run the same pure parser,
@@ -45,7 +45,12 @@ export type BangCommand =
   /** `argument` is the prompt for the forked thread. */
   | { kind: "fork"; argument: string }
   /** `argument` is "" (show), a USD amount, or `off`. */
-  | { kind: "budget"; argument: string };
+  | { kind: "budget"; argument: string }
+  /**
+   * Workspace facts. `argument` is "" (list), `add <text>`, `remove <id>` or
+   * `clear [confirm]`. `workspace fact: <text>` arrives as `add <text>`.
+   */
+  | { kind: "facts"; argument: string };
 
 /** Strip a bot mention like `<@U123>` / `<@U123|bot>` from message text. */
 export function stripMention(text: string, botUserId: string): string {
@@ -85,6 +90,14 @@ const STATUS_PATTERN = /^!status$/i;
 const RESTART_PATTERN = /^!restart$/i;
 const FORK_PATTERN = /^!fork(?:\s+([\s\S]*))?$/i;
 const BUDGET_PATTERN = /^!budget(?:\s+([\s\S]*))?$/i;
+const FACTS_PATTERN = /^!facts?(?:\s+([\s\S]*))?$/i;
+/**
+ * `workspace fact: <text>` (also `-` or an em dash instead of the colon). The
+ * separator is required, so a prompt like "workspace fact checking" is not
+ * taken as a command.
+ */
+const WORKSPACE_FACT_PATTERN = /^workspace\s+fact\s*[:\-\u2013\u2014]\s*([\s\S]*)$/i;
+const WORKSPACE_FACTS_LIST_PATTERN = /^workspace\s+facts\??$/i;
 
 /**
  * Parse a message into a command, or null when it is an ordinary prompt.
@@ -160,6 +173,21 @@ export function parseBangCommand(
   const budget = BUDGET_PATTERN.exec(normalized);
   if (budget) {
     return { kind: "budget", argument: (budget[1] ?? "").trim() };
+  }
+
+  const facts = FACTS_PATTERN.exec(normalized);
+  if (facts) {
+    return { kind: "facts", argument: (facts[1] ?? "").trim() };
+  }
+
+  const workspaceFact = WORKSPACE_FACT_PATTERN.exec(normalized);
+  if (workspaceFact) {
+    const text = (workspaceFact[1] ?? "").trim();
+    return { kind: "facts", argument: text.length > 0 ? `add ${text}` : "add" };
+  }
+
+  if (WORKSPACE_FACTS_LIST_PATTERN.test(normalized)) {
+    return { kind: "facts", argument: "" };
   }
 
   return null;

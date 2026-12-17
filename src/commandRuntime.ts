@@ -78,9 +78,11 @@ import {
 import { idResolutionMessage, resolveId } from "./idRef.js";
 import { type RunRegistry, type StatusSetter } from "./live.js";
 import {
+  MemoryError,
   MemoryStore,
   channelScope,
   personalScope,
+  workspaceScope,
 } from "./memory.js";
 import { checkChannelMemoryAccess } from "./memoryTools.js";
 import {
@@ -444,6 +446,118 @@ export class CommandRuntime {
       case "budget":
         await this.budgetCommand(context, command.argument);
         return { status: "done" };
+      case "facts":
+        await this.factsCommand(context, command.argument);
+        return { status: "done" };
+    }
+  }
+
+  // -- workspace facts ------------------------------------------------------
+
+  /**
+   * `!facts` lists the workspace facts (anyone allowed to use the bot);
+   * `add`, `remove` and `clear` are limited to ADMIN_SLACK_USER_IDS. With no
+   * admins configured, nobody can change them.
+   */
+  private async factsCommand(context: CommandContext, argument: string): Promise<void> {
+    if (!(await this.guard(context))) return;
+    const { channel, threadTs, userId } = context;
+    const reply = (text: string, blocks?: types.KnownBlock[]): Promise<void> =>
+      this.replyEphemeral({ channel, threadTs, userId, text, ...(blocks ? { blocks } : {}) });
+    const isAdmin = this.deps.adminUsers.has(userId);
+    const scope = workspaceScope();
+    const trimmed = argument.trim();
+
+    if (trimmed === "" || /^list$/i.test(trimmed)) {
+      const list = await this.deps.memory.list(scope).catch((err: unknown) => {
+        this.deps.log(`could not list workspace facts: ${publicErrorText(err)}`);
+        return { entries: [], unreadable: 0 };
+      });
+      const { factsListBlocks } = await import("./commandViews.js");
+      const view = factsListBlocks({ list, isAdmin });
+      await reply(view.text, view.blocks);
+      return;
+    }
+
+    const add = /^add(?:\s+([\s\S]*))?$/i.exec(trimmed);
+    const remove = /^(?:remove|forget|delete)(?:\s+(\S+))?$/i.exec(trimmed);
+    const clear = /^clear(?:\s+(confirm))?$/i.exec(trimmed);
+    if (!add && !remove && !clear) {
+      await reply(
+        "Usage: `workspace fact: <text>` to add one, `!facts` to list them, `!facts remove <id>`, `!facts clear`.",
+      );
+      return;
+    }
+
+    if (!isAdmin) {
+      await reply(
+        this.deps.adminUsers.size === 0
+          ? "Workspace facts can only be changed by bot admins, and none are set up. The bot's operator can add Slack user IDs to `ADMIN_SLACK_USER_IDS`."
+          : "Only bot admins can change workspace facts. `!facts` shows the current ones.",
+      );
+      return;
+    }
+
+    if (add) {
+      const text = (add[1] ?? "").trim();
+      if (text.length === 0) {
+        await reply("Write the fact after the colon, e.g. `workspace fact: our standup is at 10:00 SGT`.");
+        return;
+      }
+      try {
+        const result = await this.deps.memory.add(scope, text, userId);
+        this.deps.log(
+          `workspace fact ${result.duplicate ? "already saved" : "added"} by user=${userId} id=${result.entry.id}`,
+        );
+        await reply(
+          result.duplicate
+            ? `That fact is already saved (\`${result.entry.id.slice(0, 8)}\`).`
+            : `:white_check_mark: Workspace fact saved (\`${result.entry.id.slice(0, 8)}\`). Claude will see it in every conversation from the next message on.`,
+        );
+      } catch (err) {
+        if (err instanceof MemoryError) {
+          await reply(err.message.replace(/memory note/g, "workspace fact"));
+          return;
+        }
+        this.deps.log(`could not save a workspace fact: ${publicErrorText(err)}`);
+        await reply("Sorry, I couldn't save that fact. Please try again.");
+      }
+      return;
+    }
+
+    if (remove) {
+      const typed = remove[1];
+      if (!typed) {
+        await reply("Say which one: `!facts remove <id>` (ids are shown by `!facts`).");
+        return;
+      }
+      const list = await this.deps.memory.list(scope).catch(() => ({ entries: [], unreadable: 0 }));
+      const hit = resolveId(typed, list.entries.map((entry) => entry.id));
+      if (!hit.ok) {
+        await reply(idResolutionMessage(hit, "workspace fact"));
+        return;
+      }
+      const removed = await this.deps.memory.remove(scope, hit.id).catch(() => false);
+      if (removed) this.deps.log(`workspace fact removed by user=${userId} id=${hit.id}`);
+      await reply(removed ? ":wastebasket: Workspace fact removed." : "That fact was already gone.");
+      return;
+    }
+
+    if (clear) {
+      const count = this.deps.memory.count(scope);
+      if (count === 0) {
+        await reply("There are no workspace facts to clear.");
+        return;
+      }
+      if (!clear[1]) {
+        await reply(
+          `This deletes all ${count} workspace fact(s) for everyone. Send \`!facts clear confirm\` to do it.`,
+        );
+        return;
+      }
+      const removed = await this.deps.memory.clear(scope);
+      this.deps.log(`workspace facts cleared by user=${userId} (${removed})`);
+      await reply(`:wastebasket: Removed ${removed} workspace fact(s).`);
     }
   }
 

@@ -65,7 +65,9 @@ import {
   type MemoryStore,
   channelScope,
   formatMemoryForPrompt,
+  formatWorkspaceFactsForPrompt,
   personalScope,
+  workspaceScope,
 } from "./memory.js";
 import { checkChannelMemoryAccess } from "./memoryTools.js";
 import {
@@ -835,6 +837,12 @@ export class RunService {
     let personalNotes: MemoryEntry[] = [];
     let channelNotes: MemoryEntry[] = [];
     let channelKnowledge: KnowledgeSnapshot = { files: [] };
+    let workspaceFacts: MemoryEntry[] = [];
+    try {
+      workspaceFacts = (await memory.list(workspaceScope())).entries;
+    } catch (err) {
+      log(`could not read workspace facts: ${publicErrorText(err)}`);
+    }
     try {
       personalNotes = (await memory.list(personalScope(userId))).entries;
     } catch (err) {
@@ -895,6 +903,8 @@ export class RunService {
     if (contextText.length > 0) promptParts.push(contextText);
     const channelInstructions = formatChannelInstructions(channelSettings?.instructions ?? "");
     if (channelInstructions.length > 0) promptParts.push(channelInstructions);
+    const factsBlock = formatWorkspaceFactsForPrompt(workspaceFacts);
+    if (factsBlock.length > 0) promptParts.push(factsBlock);
     const memoryBlock = formatMemoryForPrompt(personalNotes, channelNotes);
     if (memoryBlock.length > 0) promptParts.push(memoryBlock);
     const knowledgeBlock = formatChannelKnowledgeForPrompt(channelKnowledge);

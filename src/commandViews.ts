@@ -29,6 +29,7 @@ export const HELP_TEXT = [
   "• `!memory` — list your personal notes (add `channel` for this channel's notes)",
   "• `!memory forget <id>` — remove one of your notes (exact id, or an unambiguous prefix of at least 6 characters)",
   "• `!memory clear` — clear notes (with confirmation)",
+  "• `!facts` — list the workspace facts every run sees; admins add one with `workspace fact: <text>` (or `!facts add <text>`), and use `!facts remove <id>` / `!facts clear`",
   "• `!configure` — open this channel's settings modal from a button (instructions, default model/effort, participation, monthly budget); by default only a workspace admin can change the instructions",
   "• `!mute` / `!unmute` — mute or unmute this thread for 24 hours (thread starter, someone Claude answered there, or an admin)",
   "• `!connectors` — list, add, enable, disable and remove your remote MCP connectors",
@@ -139,6 +140,62 @@ function memorySection(title: string, list: MemoryList): types.KnownBlock[] {
     });
   }
   return blocks;
+}
+
+/** `!facts` list: every fact with its id, newest last. */
+export function factsListBlocks(args: {
+  list: MemoryList;
+  isAdmin: boolean;
+}): { text: string; blocks: types.KnownBlock[] } {
+  const { list, isAdmin } = args;
+  const blocks: types.KnownBlock[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*Workspace facts* (${list.entries.length}) — Claude sees these in every conversation.`,
+      },
+    },
+  ];
+  if (list.unreadable > 0) {
+    blocks.push({
+      type: "context",
+      elements: [{ type: "mrkdwn", text: `${list.unreadable} unreadable fact(s) were skipped.` }],
+    });
+  }
+  if (list.entries.length === 0) {
+    blocks.push({
+      type: "context",
+      elements: [{ type: "mrkdwn", text: "No workspace facts yet." }],
+    });
+  }
+  const shown = list.entries.slice(-40);
+  for (const entry of shown) {
+    blocks.push({
+      type: "section",
+      text: { type: "mrkdwn", text: `• ${safeNoteText(entry.text, 500)}  \`${entry.id.slice(0, 8)}\`` },
+    });
+  }
+  if (list.entries.length > shown.length) {
+    blocks.push({
+      type: "context",
+      elements: [
+        { type: "mrkdwn", text: `${list.entries.length - shown.length} older fact(s) are not shown.` },
+      ],
+    });
+  }
+  blocks.push({
+    type: "context",
+    elements: [
+      {
+        type: "mrkdwn",
+        text: isAdmin
+          ? "Add: `workspace fact: <text>` · Remove: `!facts remove <id>` · Remove all: `!facts clear`"
+          : "Only bot admins can add or remove workspace facts.",
+      },
+    ],
+  });
+  return { text: `Workspace facts (${list.entries.length})`, blocks };
 }
 
 export function memoryListBlocks(args: {
