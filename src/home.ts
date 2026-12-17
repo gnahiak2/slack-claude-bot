@@ -29,6 +29,7 @@ import {
 import { EFFORT_LEVELS, effortDisplayName, type EffortLevel } from "./effort.js";
 import { modelDisplayName, modelSelectElement, type ModelPolicy } from "./models.js";
 import type { MemoryEntry } from "./memory.js";
+import { POLICY_AGREEMENT_TEXT } from "./policy.js";
 import { redact } from "./redact.js";
 import { describe, type Schedule } from "./schedules.js";
 import { type SlackAccountState, slackAccountBlocks } from "./slackConnect.js";
@@ -341,6 +342,7 @@ function accountBlocks(state: HomeState): types.KnownBlock[] {
       if (state.allowed.has("oauth")) {
         blocks.push(context(SUBSCRIPTION_TERMS_WARNING));
       }
+      blocks.push(context(POLICY_AGREEMENT_TEXT));
       blocks.push(
         actions(
           button({

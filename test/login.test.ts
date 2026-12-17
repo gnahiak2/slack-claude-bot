@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { SUBSCRIPTION_TERMS_WARNING } from "../src/credentials.ts";
+import { POLICY_URL } from "../src/policy.ts";
 import {
   LOGIN_STORE_FAILED_TEXT,
   LOGIN_SUBMIT_CALLBACK,
@@ -57,6 +58,7 @@ test("modal: view and reply text never contain a token", () => {
     "subscription logins carry the terms warning",
   );
   assert.match(view, /code\.claude\.com\/docs\/en\/legal-and-compliance/);
+  assert.ok(view.includes(POLICY_URL), "the login modal links the policy");
   assert.ok(!view.includes(OAUTH));
   assert.ok(!loginSavedText("oauth_token").includes("sk-ant"));
   assert.ok(!LOGIN_STORE_FAILED_TEXT.includes("sk-ant"));

@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { SUBSCRIPTION_TERMS_WARNING } from "../src/credentials.ts";
+import { POLICY_URL } from "../src/policy.ts";
 import { buildModelPolicy } from "../src/models.ts";
 import { emptyTotals } from "../src/usage.ts";
 import {
@@ -130,6 +131,7 @@ test("home: not connected explains how to get a token and offers Connect", () =>
   assert.ok(text.includes("claude setup-token"));
   assert.ok(text.includes("API key"));
   assert.ok(text.includes(SUBSCRIPTION_TERMS_WARNING));
+  assert.ok(text.includes(POLICY_URL), "the connect card links the policy");
   assert.deepEqual(accountButtonTexts(blocks), ["Connect"]);
 
   const actions = blocks.find((block) => block.type === "actions") as {
