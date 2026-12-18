@@ -11,6 +11,7 @@ import {
   type CredentialKind,
   type CredentialType,
 } from "./credentials.js";
+import { POLICY_AGREEMENT_TEXT } from "./policy.js";
 
 /**
  * The `/claude-login` modal.
@@ -59,6 +60,7 @@ export function loginView(
       ? "The token is encrypted with AES-256-GCM before it is stored, is only used for your own requests, and is never shown again."
       : `This bot only accepts ${describeAllowedCredentialTypes(allowed)}. The token is encrypted with AES-256-GCM before it is stored and is never shown again.`,
   );
+  lines.push("", POLICY_AGREEMENT_TEXT);
 
   return {
     type: "modal",

@@ -79,6 +79,7 @@ import {
   normalizeModel,
   resolveModel,
 } from "./models.js";
+import { POLICY_AGREEMENT_TEXT } from "./policy.js";
 import type { PrefsStore } from "./prefs.js";
 import {
   type AgentDirs,
@@ -644,7 +645,7 @@ export class RunService {
     if (registration.controller.signal.aborted) return stoppedDuringPrep();
     if (!token) {
       return refuse(
-        "I don't have a Claude credential for you yet. Run `/claude-login` and paste your token.",
+        `I don't have a Claude credential for you yet. Run \`/claude-login\` and paste your token.\n\n${POLICY_AGREEMENT_TEXT}`,
       );
     }
 
