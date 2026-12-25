@@ -6,7 +6,7 @@
 # The x64 build targets Bun's "baseline" runtime, which also runs on hosts
 # without AVX2.
 # ---------------------------------------------------------------------------
-FROM oven/bun:1.4.5 AS build
+FROM oven/bun:1.5.0 AS build
 
 WORKDIR /app
 
