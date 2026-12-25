@@ -18,15 +18,15 @@
     "test:compiled": "BOT_EXECUTABLE=dist/slack-claude-bot bun test --parallel=4 selfExec slackHttp startup legacyManifest"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.346",
-    "@modelcontextprotocol/sdk": "1.32.2",
-    "@slack/bolt": "^5.2.0",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.355",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@slack/bolt": "^5.2.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/bun": "1.4",
+    "@types/bun": "1.5",
     "@types/node": "^22.10.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "packageManager": "bun@1.4.5"
 }
