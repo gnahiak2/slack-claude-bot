@@ -14,7 +14,7 @@ import path from "node:path";
 
 import { LogLevel } from "@slack/bolt";
 
-import { parseDirectory, parseLogLevel, parseRuntimeConfig } from "../src/config.ts";
+import { parseDirectory, parseHttpPort, parseLogLevel, parseRuntimeConfig } from "../src/config.ts";
 import { bundledPluginDir } from "../src/skills.ts";
 import { agentStateDir } from "../src/privileges.ts";
 
@@ -134,6 +134,7 @@ test("compose: optional settings are empty-safe passthroughs and no secrets go i
     "SLACK_CLIENT_ID",
     "SLACK_OAUTH_REDIRECT_URL",
     "OAUTH_PORT",
+    "PUBLIC_PATH_PREFIX",
   ]);
 
   const seen = new Set<string>();
@@ -174,7 +175,7 @@ test("compose: SOURCE_COMMIT arrives through Coolify's .env, never as an environ
   assert.equal(coolify.get("env_file"), undefined);
 });
 
-test("compose: the local file publishes the OAuth callback on loopback only", () => {
+test("compose: the local file publishes the HTTP port on loopback only", () => {
   const local = readService("docker-compose.yml", "bot");
   assert.deepEqual(unquoted(local.get("ports")), [
     "127.0.0.1:${OAUTH_PORT:-3000}:${OAUTH_PORT:-3000}",
@@ -280,4 +281,13 @@ test("config: LOG_LEVEL keeps a safe default for anything unrecognised", () => {
   assert.equal(parseLogLevel("nope"), LogLevel.INFO);
   assert.equal(parseLogLevel("debug"), LogLevel.DEBUG);
   assert.equal(parseLogLevel("WARN"), LogLevel.WARN);
+});
+
+test("config: OAUTH_PORT defaults to 3000 and a bad value stops startup", () => {
+  assert.equal(parseHttpPort(undefined), 3000);
+  assert.equal(parseHttpPort(""), 3000);
+  assert.equal(parseHttpPort("8080"), 8080);
+  for (const bad of ["0", "65536", "30x0", "-1"]) {
+    assert.throws(() => parseHttpPort(bad), /OAUTH_PORT/, bad);
+  }
 });

@@ -467,7 +467,7 @@ export class SlackUserTokenStore {
       });
   }
 
-  /** Re-encrypt every readable record with the active key (`npm run rotate-keys`). */
+  /** Re-encrypt every readable record with the active key (`bun run rotate-keys`). */
   async rotateAll(): Promise<RotationReport> {
     return this.mutex.run(async () => {
       const countKids = (users: Record<string, StoredSlackToken>): Record<string, number> => {

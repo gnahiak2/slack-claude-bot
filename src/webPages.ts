@@ -1,5 +1,5 @@
 /**
- * The public web pages served by the OAuth callback server.
+ * The public web pages served on the bot's HTTP port.
  *
  * Every page is a fixed string built once at start-up: nothing from a request,
  * the configuration, a workspace or a user is ever interpolated. There is no
@@ -11,7 +11,6 @@
 
 import { createHash } from "node:crypto";
 
-import type { SlackOAuthPaths } from "./slackPaths.js";
 
 export const PROJECT_URL = "https://github.com/gnahiak2/slack-claude-bot";
 
@@ -291,14 +290,3 @@ export const PAGE_LANDING = layout({
     `<p class="cta">Source and setup notes: <a href="${PROJECT_URL}" rel="noreferrer noopener">github.com/gnahiak2/slack-claude-bot</a></p>`,
   ].join(""),
 });
-
-/**
- * The public prefix root, in every form the proxy may deliver it: `/<prefix>`,
- * `/<prefix>/` and the prefix-stripped `/`. Without a prefix only `/`. Never
- * includes a callback or health path, so it cannot shadow them.
- */
-export function landingPaths(paths: SlackOAuthPaths): readonly string[] {
-  const candidates = paths.prefix === null ? ["/"] : [`/${paths.prefix}`, `/${paths.prefix}/`, "/"];
-  const taken = new Set([...paths.acceptedCallbackPaths, ...paths.healthPaths]);
-  return candidates.filter((path) => !taken.has(path));
-}

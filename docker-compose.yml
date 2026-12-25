@@ -5,12 +5,10 @@ services:
     # .env holds non-secret settings only (model, allowlists, log level, paths).
     env_file:
       - .env
-    # Slack's hosted MCP server needs a public OAuth callback. The bot listens
-    # on OAUTH_PORT (default 3000) only when SLACK_CLIENT_ID,
-    # SLACK_OAUTH_REDIRECT_URL and the slack_client_secret file are all present;
-    # otherwise nothing listens and this mapping is unused. Bound to loopback so
-    # it is never on a public interface: put your own proxy (ngrok, Caddy,
-    # Cloudflare Tunnel, ...) in front of it.
+    # Slack delivers events, buttons and slash commands to this port over HTTPS,
+    # and the optional OAuth callback uses it too. Bound to loopback so it is
+    # never on a public interface: put your own proxy (ngrok, Caddy, Cloudflare
+    # Tunnel, ...) in front of it.
     ports:
       - "127.0.0.1:${OAUTH_PORT:-3000}:${OAUTH_PORT:-3000}"
     # Secret files are mounted at /run/secrets/<name>. They are bind mounts, so
@@ -18,7 +16,7 @@ services:
     # scripts/init-secrets.sh (0600) and never commit them.
     secrets:
       - slack_bot_token
-      - slack_app_token
+      - slack_signing_secret
       - encryption_keys
     volumes:
       # data/ holds sealed credentials + the uid/session/dedupe maps (root 0700).
@@ -40,7 +38,7 @@ services:
     # HOME, CLAUDE_CONFIG_DIR and TMPDIR) or the tmpfs below.
     read_only: true
     tmpfs:
-      # Scratch space for the bot's node process and any tool that falls back
+      # Scratch space for the bot's process and any tool that falls back
       # to /tmp. Per-agent TMPDIR lives in agent-state/<uid>/tmp, not here.
       - /tmp:mode=1777,size=256m
     restart: unless-stopped
@@ -74,7 +72,7 @@ services:
 secrets:
   slack_bot_token:
     file: ./secrets/slack_bot_token
-  slack_app_token:
-    file: ./secrets/slack_app_token
+  slack_signing_secret:
+    file: ./secrets/slack_signing_secret
   encryption_keys:
     file: ./secrets/encryption_keys

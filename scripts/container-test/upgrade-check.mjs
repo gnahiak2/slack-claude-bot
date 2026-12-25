@@ -1,16 +1,17 @@
 // Verify a data/workspaces/agent-state layout with the mounted image's code.
 // Run inside the image as root with the usual compose mounts.
+import { load } from "./mod.mjs";
 import { spawnSync } from "node:child_process";
 import { readFileSync, lstatSync } from "node:fs";
 import path from "node:path";
 
 import { setprivFlags } from "./caps.mjs";
 
-const { prepareRuntimeDirs } = await import("/app/dist/privileges.js");
-const { parseKeysFile } = await import("/app/dist/keys.js");
-const { UserStore, SessionStore } = await import("/app/dist/store.js");
-const { PrefsStore } = await import("/app/dist/prefs.js");
-const { UidStore } = await import("/app/dist/uids.js");
+const { prepareRuntimeDirs } = await load("privileges");
+const { parseKeysFile } = await load("keys");
+const { UserStore, SessionStore } = await load("store");
+const { PrefsStore } = await load("prefs");
+const { UidStore } = await load("uids");
 
 const DATA = "/app/data";
 const WS = "/app/workspaces";

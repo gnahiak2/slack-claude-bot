@@ -4,20 +4,17 @@
  * Each Slack user connects their own Slack account so that Slack's MCP server
  * (https://mcp.slack.com/mcp) acts **as them**. This module owns:
  *
- *   - the feature gate and its settings (SLACK_CLIENT_ID, SLACK_OAUTH_REDIRECT_URL,
- *     OAUTH_PORT and the `slack_client_secret` secret file);
+ *   - the feature gate and its settings (SLACK_CLIENT_ID, SLACK_OAUTH_REDIRECT_URL
+ *     and the `slack_client_secret` secret file);
  *   - the authorization URL and the code exchange (`oauth.v2_user/authorize` +
  *     `oauth.v2.user.access`, a confidential client: no PKCE, because enabling
  *     PKCE on the app cannot be undone);
  *   - the single-use, 10 minute, user-bound `state` store;
  *   - identity verification of the minted token against that state;
- *   - the tiny callback server (`GET` on the OAuth callback and the health path
- *     only), with size/time limits, budget and concurrency limits, security
- *     headers and static result pages.
+ *   - the callback route (served by ./httpServer.ts), with a deadline, budget and
+ *     concurrency limits, security headers and static result pages.
  *
- * Nothing here logs a query string, an authorization code or a token. The
- * callback server answers only two kinds of path and 404s everything else, so
- * it cannot become a general-purpose web surface. A request is only charged
+ * Nothing here logs a query string, an authorization code or a token. A request is only charged
  * against the callback budget once it carries a live, single-use `state`; the
  * budget is keyed by the Slack user inside that state, never by the socket
  * address (behind a proxy that is always the proxy's) and never by
@@ -26,7 +23,7 @@
  * Public address and path prefix
  * ------------------------------
  * Production puts the bot behind a proxy that routes `https://api.example.com/claude`
- * to OAUTH_PORT, and the proxy may or may not strip the `/claude` prefix. So the
+ * to the bot's port, and the proxy may or may not strip the `/claude` prefix. So the
  * server accepts the configured callback path *exactly*
  * (`/claude/slack/oauth/callback`) and the same path with its first segment
  * removed (`/slack/oauth/callback`), and the same pair for the health path. The
@@ -35,22 +32,19 @@
  */
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { createServer, type Server, type ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 
-import { parseCommit } from "./commit.js";
+import { respond } from "./httpRespond.js";
+import type { RequestHandler } from "./httpServer.js";
 import type { SlackOAuthPaths } from "./slackPaths.js";
 import { resolveOAuthPaths } from "./slackPaths.js";
 import {
-  CONTENT_SECURITY_POLICY,
   PAGE_BUSY,
   PAGE_DENIED,
   PAGE_FAILED,
-  PAGE_LANDING,
   PAGE_METHOD,
   PAGE_MISMATCH,
-  PAGE_NOT_FOUND,
   PAGE_OK,
-  landingPaths,
   resultPage,
 } from "./webPages.js";
 
@@ -112,7 +106,6 @@ export const SLACK_USER_SCOPES: readonly string[] = [
 export const SLACK_CORE_SCOPES: readonly string[] = ["search:read.public"];
 
 export const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
-export const DEFAULT_OAUTH_PORT = 3000;
 /** Longest callback URL the server will parse. Longer is refused before parsing. */
 export const MAX_CALLBACK_URL_CHARS = 2048;
 
@@ -121,7 +114,6 @@ export interface SlackOAuthConfig {
   clientSecret: string;
   /** Exactly what is sent to Slack as `redirect_uri`. */
   redirectUrl: string;
-  port: number;
   paths: SlackOAuthPaths;
 }
 
@@ -133,16 +125,6 @@ export type SlackOAuthConfigResult =
 function nonEmpty(raw: string | undefined): string | null {
   const value = (raw ?? "").trim();
   return value.length > 0 ? value : null;
-}
-
-/** OAUTH_PORT: 1-65535, default 3000; anything else is refused. */
-export function parseOAuthPort(raw: string | undefined): number | null {
-  const value = nonEmpty(raw);
-  if (value === null) return DEFAULT_OAUTH_PORT;
-  if (!/^\d{1,5}$/.test(value)) return null;
-  const port = Number.parseInt(value, 10);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-  return port;
 }
 
 /**
@@ -157,7 +139,6 @@ export function resolveSlackOAuthConfig(args: {
   const clientId = nonEmpty(args.env.SLACK_CLIENT_ID);
   const redirectUrl = nonEmpty(args.env.SLACK_OAUTH_REDIRECT_URL);
   const secret = nonEmpty(args.clientSecret ?? undefined);
-  const port = parseOAuthPort(args.env.OAUTH_PORT);
 
   const missing: string[] = [];
   if (clientId === null) missing.push("SLACK_CLIENT_ID");
@@ -167,12 +148,6 @@ export function resolveSlackOAuthConfig(args: {
     return {
       enabled: false,
       reason: `not configured (missing ${missing.join(", ")}); Slack's hosted MCP tools are off`,
-    };
-  }
-  if (port === null) {
-    return {
-      enabled: false,
-      reason: `OAUTH_PORT is not a port number (1-65535); Slack's hosted MCP tools are off`,
     };
   }
 
@@ -190,7 +165,6 @@ export function resolveSlackOAuthConfig(args: {
       clientId: clientId!,
       clientSecret: secret!,
       redirectUrl: redirectUrl!,
-      port,
       paths,
     },
   };
@@ -276,7 +250,7 @@ export class OAuthStateStore {
    * Look a state up without consuming it. Cheap (one hash and one map read, no
    * I/O) and side-effect free apart from pruning expired entries.
    *
-   * The callback server uses this as its first gate: a request that carries no
+   * The callback route uses this as its first gate: a request that carries no
    * live state is answered and dropped before it can spend any of the callback
    * budget that a real, in-flight authorization needs.
    */
@@ -633,7 +607,7 @@ export function verifyTokenIdentity(
  * The key must be something the request *proves*, never a network address: in
  * production every request arrives from the reverse proxy, so `remoteAddress`
  * is the same for everyone and would turn one attacker's flood into a global
- * outage. The callback server therefore keys by the Slack user id inside a live,
+ * outage. The callback route therefore keys by the Slack user id inside a live,
  * single-use `state` — a value an attacker cannot mint — and only after that
  * live state has been found.
  */
@@ -697,22 +671,6 @@ export class RateLimiter {
 // The page markup lives in ./webPages.ts.
 export { resultPage };
 
-const SECURITY_HEADERS: Readonly<Record<string, string>> = {
-  "content-type": "text/html; charset=utf-8",
-  "cache-control": "no-store",
-  "referrer-policy": "no-referrer",
-  "x-content-type-options": "nosniff",
-  "x-frame-options": "DENY",
-  "cross-origin-opener-policy": "same-origin",
-  "cross-origin-resource-policy": "same-origin",
-  "x-robots-tag": "noindex, nofollow",
-  // No cookies are ever set and no scripts are allowed to run. Deliberately no
-  // Strict-Transport-Security: this host is shared with other services and an
-  // includeSubDomains policy here would affect them.
-  // The only allowance is the hash of the one inline stylesheet.
-  "content-security-policy": CONTENT_SECURITY_POLICY,
-};
-
 // ---------------------------------------------------------------------------
 // Callback server
 // ---------------------------------------------------------------------------
@@ -721,10 +679,6 @@ const SECURITY_HEADERS: Readonly<Record<string, string>> = {
 export const MAX_CONCURRENT_EXCHANGES = 4;
 /** Backstop for one callback, including the exchange round trip. */
 export const CALLBACK_DEADLINE_MS = 15_000;
-/** Idle/overall socket limit for one callback connection. */
-export const CALLBACK_SOCKET_TIMEOUT_MS = 15_000;
-/** Hard cap on simultaneous connections to the callback port. */
-export const MAX_CALLBACK_CONNECTIONS = 64;
 
 export interface OAuthCallbackDeps {
   config: SlackOAuthConfig;
@@ -748,40 +702,15 @@ export interface OAuthCallbackDeps {
   limiter?: RateLimiter;
   /** Overrides MAX_CONCURRENT_EXCHANGES (tests). */
   maxConcurrent?: number;
-  /**
-   * The commit this build runs, reported by `/healthz` so a deployment can be
-   * verified from outside. Anything that is not a full 40-character hex SHA is
-   * dropped, and the route then reports no commit at all.
-   */
-  commit?: string | null;
-}
-
-export interface OAuthCallbackServer {
-  server: Server;
-  listen(): Promise<void>;
-  close(): Promise<void>;
-  /** Absolute paths this server answers, for the startup log. */
-  paths(): { callback: string[]; health: string[] };
-}
-
-function respond(
-  response: ServerResponse,
-  status: number,
-  body: string,
-  extra: Record<string, string> = {},
-): void {
-  if (response.writableEnded || response.destroyed) return;
-  response.writeHead(status, { ...SECURITY_HEADERS, ...extra });
-  response.end(body);
 }
 
 /**
- * The callback server. Exactly two routes exist: the OAuth callback (configured
- * path and its prefix-stripped alias) and the health path (both forms).
+ * The OAuth callback route. ./httpServer.ts only sends it the callback paths
+ * (the configured one and its prefix-stripped alias).
  *
  * Order of checks is part of the design, because this port is public:
  *
- *  1. the method, the path and the URL length (pure string work);
+ *  1. the method and the URL length (pure string work);
  *  2. that the request carries a **live, single-use state** — one SHA-256 and
  *     one map read, no I/O, no side effect (`OAuthStateStore.peek`);
  *  3. only then the rate limit (keyed by the Slack user id inside that state,
@@ -791,87 +720,15 @@ function respond(
  *     in-flight exchange cap;
  *  4. the state is consumed, so a replay cannot reach the exchange.
  *
- * Junk (a wrong path, no state, a guessed state) is answered and dropped before
+ * Junk (no state, a guessed state) is answered and dropped before
  * it can spend any of the budget a real, in-flight authorization needs.
  */
-export function createOAuthCallbackServer(deps: OAuthCallbackDeps): OAuthCallbackServer {
+export function createOAuthCallbackHandler(deps: OAuthCallbackDeps): RequestHandler {
   const limiter = deps.limiter ?? new RateLimiter();
   const exchange = deps.exchange ?? exchangeCode;
   const revoke = deps.revoke ?? revokeUserToken;
-  const paths = deps.config.paths;
-  const landing = landingPaths(paths);
   const maxConcurrent = Math.max(1, deps.maxConcurrent ?? MAX_CONCURRENT_EXCHANGES);
-  // Parsed once, here: the route only ever reports a value that passed the
-  // shape check, whatever the caller passed in.
-  const commit = parseCommit(deps.commit);
-  const healthBody =
-    commit === null
-      ? JSON.stringify({ ok: true })
-      : JSON.stringify({ ok: true, commit });
   let active = 0;
-
-  const server = createServer((request, response) => {
-    // Time limits per connection; no request body is ever read.
-    request.socket.setTimeout(CALLBACK_SOCKET_TIMEOUT_MS);
-
-    const path = (request.url ?? "").split("?")[0] ?? "";
-    const query = (request.url ?? "").slice(path.length);
-
-    // Health checks are cheap and may be polled by the platform; they are not
-    // rate limited and touch no state.
-    if (paths.healthPaths.includes(path)) {
-      if (request.method !== "GET") {
-        respond(response, 405, PAGE_METHOD, { allow: "GET" });
-        return;
-      }
-      respond(response, 200, healthBody, {
-        "content-type": "application/json; charset=utf-8",
-      });
-      return;
-    }
-
-    // Everything that is not the callback path is answered and dropped here,
-    // before any state lookup or budget charge.
-    if (!paths.acceptedCallbackPaths.includes(path)) {
-      // The public prefix root: a fixed page, no state, no budget.
-      if (landing.includes(path)) {
-        if (request.method !== "GET") respond(response, 405, PAGE_METHOD, { allow: "GET" });
-        else respond(response, 200, PAGE_LANDING);
-        return;
-      }
-      respond(response, 404, PAGE_NOT_FOUND);
-      return;
-    }
-    if (request.method !== "GET") {
-      respond(response, 405, PAGE_METHOD, { allow: "GET" });
-      return;
-    }
-    if ((request.url ?? "").length > MAX_CALLBACK_URL_CHARS) {
-      respond(response, 400, PAGE_FAILED);
-      return;
-    }
-
-    void handleCallback({ query, response }).catch(() => {
-      // Never leak a message (it could contain the code) and never crash.
-      respond(response, 500, PAGE_FAILED);
-    });
-  });
-
-  server.requestTimeout = 5_000;
-  server.headersTimeout = 5_000;
-  server.keepAliveTimeout = 2_000;
-  // Bound total work: a connection flood is refused by the kernel rather than
-  // turned into unbounded sockets.
-  server.maxConnections = MAX_CALLBACK_CONNECTIONS;
-  // An error on an accepted socket (a reset, a TLS-less probe) must be logged
-  // and dropped, never left to crash the bot.
-  server.on("error", (error: unknown) => {
-    deps.log(
-      `slack oauth: callback server error: ${
-        error instanceof Error ? error.message : "unknown error"
-      }`,
-    );
-  });
 
   async function handleCallback(args: {
     query: string;
@@ -1033,35 +890,20 @@ export function createOAuthCallbackServer(deps: OAuthCallbackDeps): OAuthCallbac
     );
   }
 
-  return {
-    server,
-    listen(): Promise<void> {
-      return new Promise((resolve, reject) => {
-        const onError = (error: unknown): void => {
-          server.removeListener("listening", onListening);
-          reject(error);
-        };
-        const onListening = (): void => {
-          server.removeListener("error", onError);
-          resolve();
-        };
-        server.once("error", onError);
-        server.once("listening", onListening);
-        server.listen(deps.config.port);
-      });
-    },
-    close(): Promise<void> {
-      return new Promise((resolve) => {
-        server.close(() => resolve());
-        // A hung keep-alive connection must not hold shutdown open.
-        setTimeout(() => resolve(), 2_000).unref?.();
-      });
-    },
-    paths() {
-      return {
-        callback: [...paths.acceptedCallbackPaths],
-        health: [...paths.healthPaths],
-      };
-    },
+  return (request, response) => {
+    if (request.method !== "GET") {
+      respond(response, 405, PAGE_METHOD, { allow: "GET" });
+      return;
+    }
+    const url = request.url ?? "";
+    if (url.length > MAX_CALLBACK_URL_CHARS) {
+      respond(response, 400, PAGE_FAILED);
+      return;
+    }
+    const start = url.indexOf("?");
+    void handleCallback({ query: start < 0 ? "" : url.slice(start), response }).catch(() => {
+      // Never leak a message (it could contain the code) and never crash.
+      respond(response, 500, PAGE_FAILED);
+    });
   };
 }

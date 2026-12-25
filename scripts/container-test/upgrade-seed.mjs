@@ -1,17 +1,16 @@
 // Seed a data/workspaces/agent-state layout using the production image.
 // Run inside that image as root with the usual compose mounts.
+import { load } from "./mod.mjs";
 import { readFileSync, lstatSync } from "node:fs";
 import path from "node:path";
 
-const { prepareRuntimeDirs, ensureAgentDirs, putUploadAsAgent } = await import(
-  "/app/dist/privileges.js"
-);
-const { parseKeysFile } = await import("/app/dist/keys.js");
-const { UserStore, SessionStore } = await import("/app/dist/store.js");
-const { PrefsStore } = await import("/app/dist/prefs.js");
-const { UsageStore } = await import("/app/dist/usage.js");
-const { DedupeStore } = await import("/app/dist/dedupe.js");
-const { UidStore } = await import("/app/dist/uids.js");
+const { prepareRuntimeDirs, ensureAgentDirs, putUploadAsAgent } = await load("privileges");
+const { parseKeysFile } = await load("keys");
+const { UserStore, SessionStore } = await load("store");
+const { PrefsStore } = await load("prefs");
+const { UsageStore } = await load("usage");
+const { DedupeStore } = await load("dedupe");
+const { UidStore } = await load("uids");
 
 const DATA = "/app/data";
 const WS = "/app/workspaces";

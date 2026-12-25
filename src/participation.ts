@@ -23,6 +23,7 @@ import {
   agentSandboxAvailable,
   runningAsRoot,
 } from "./privileges.js";
+import { localClaudeExecutable } from "./selfExec.js";
 
 export const AUTO_USER_MIN_INTERVAL_MS = 60_000;
 export const AUTO_CHANNEL_MIN_INTERVAL_MS = 30_000;
@@ -153,7 +154,7 @@ export function classifierQueryOptions(args: {
   abortController?: AbortController;
   sandbox?: ClassifierSandbox;
 }): Options {
-  const executable = classifierExecutable(args.sandbox);
+  const executable = classifierExecutable(args.sandbox) ?? localClaudeExecutable();
   return {
     model: args.model,
     cwd: args.agent.workspaceDir,

@@ -251,7 +251,7 @@ export class PendingRevocationStore {
     });
   }
 
-  /** Re-encrypt every readable record with the active key (`npm run rotate-keys`). */
+  /** Re-encrypt every readable record with the active key (`bun run rotate-keys`). */
   async rotateAll(): Promise<RotationReport> {
     return this.mutex.run(async () => {
       const countKids = (records: Record<string, StoredRevocation>): Record<string, number> => {

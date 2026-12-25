@@ -23,6 +23,8 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 NEW_IMAGE="${NEW_IMAGE:-slack-claude-bot:release-test}"
+# The `test` target of the Dockerfile: the new image plus sources and Bun.
+NEW_TEST_IMAGE="${NEW_TEST_IMAGE:-$NEW_IMAGE-modules}"
 OLD_IMAGE="${OLD_IMAGE:-slack-claude-bot:production-baseline-test}"
 OLD_REF="${OLD_REF:-origin/production}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/scb-upgrade.XXXXXX")"
@@ -42,6 +44,10 @@ trap cleanup EXIT
 if ! docker image inspect "$NEW_IMAGE" >/dev/null 2>&1; then
     echo "== building $NEW_IMAGE =="
     docker build -q -t "$NEW_IMAGE" "$ROOT" >/dev/null
+fi
+
+if ! docker image inspect "$NEW_TEST_IMAGE" >/dev/null 2>&1; then
+    docker build -q --target test -t "$NEW_TEST_IMAGE" "$ROOT" >/dev/null
 fi
 
 # Both commits, so a log shows what was actually compared: the baseline is the
@@ -69,6 +75,8 @@ docker build -q -t "$OLD_IMAGE" "$OLD_SRC" >/dev/null
 mkdir -p "$TMP/data" "$TMP/workspaces" "$TMP/agent-state" "$TMP/secrets"
 KEY1="$(openssl rand -hex 32 2>/dev/null || node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')"
 printf 'xoxb-fake-upgrade-token\n' > "$TMP/secrets/slack_bot_token"
+openssl rand -hex 16 > "$TMP/secrets/slack_signing_secret"
+# Only the baseline (Socket Mode) reads this one.
 printf 'xapp-fake-upgrade-token\n' > "$TMP/secrets/slack_app_token"
 printf 'k1:%s\n' "$KEY1" > "$TMP/secrets/encryption_keys"
 chmod 600 "$TMP/secrets/"*
@@ -105,7 +113,7 @@ run_container() { # name, docker-run args... (including the image)
 # What a passing startup looks like
 # ---------------------------------------------------------------------------
 # The bot is started on purpose with throw-away Slack tokens it cannot use. A
-# healthy build reads its stores, asks Slack to open a socket, is refused, logs
+# healthy build reads its stores, asks Slack who it is, is refused, logs
 # exactly one fatal line and exits 1. Requiring both the line and the exit code
 # is what makes "it started" mean "it got to Slack", instead of "the process
 # did not crash immediately".
@@ -184,7 +192,7 @@ echo "== seeding with $OLD_IMAGE ($OLD_REF at $OLD_SHA) =="
 run_container scb-upgrade-seed --entrypoint node "$OLD_IMAGE" /test/upgrade-seed.mjs
 
 echo "== new image reads the production layout =="
-run_container scb-upgrade-check-new --entrypoint node "$NEW_IMAGE" /test/upgrade-check.mjs
+run_container scb-upgrade-check-new --entrypoint bun "$NEW_TEST_IMAGE" /test/upgrade-check.mjs
 
 startup scb-upgrade-new "$NEW_IMAGE" "$TMP/new-startup.log"
 require_slack_rejected scb-upgrade-new "$TMP/new-startup.log"

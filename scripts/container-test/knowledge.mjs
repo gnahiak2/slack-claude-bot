@@ -2,6 +2,7 @@
 // read-only to the agent uid, per-run isolation, cleanup, and no root writes
 // beneath an agent-writable workspace. Also races an agent-uid attacker against
 // materialization.
+import { load } from "./mod.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -17,13 +18,13 @@ import path from "node:path";
 
 import { setprivFlags } from "./caps.mjs";
 
-const { prepareRuntimeDirs, ensureAgentDirs } = await import("/app/dist/privileges.js");
+const { prepareRuntimeDirs, ensureAgentDirs } = await load("privileges");
 const {
   KnowledgeStore,
   clearKnowledgeSnapshot,
   materializeKnowledgeSnapshot,
   resetKnowledgeSnapshots,
-} = await import("/app/dist/knowledge.js");
+} = await load("knowledge");
 
 const WS = "/app/workspaces";
 const STATE = "/app/agent-state";

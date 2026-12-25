@@ -839,7 +839,7 @@ export class ScheduleStore {
 
   /**
    * Re-encrypt every readable prompt with the active key. Used by
-   * `npm run rotate-keys`; unreadable records are left untouched and counted.
+   * `bun run rotate-keys`; unreadable records are left untouched and counted.
    */
   async rotateAll(): Promise<RotationReport> {
     return this.mutex.run(async () => {

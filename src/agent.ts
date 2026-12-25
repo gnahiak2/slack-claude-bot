@@ -26,6 +26,7 @@ import {
   agentSandboxAvailable,
 } from "./privileges.js";
 import { redact, registerSecret, unregisterSecret } from "./redact.js";
+import { localClaudeExecutable } from "./selfExec.js";
 import { applyGeneration } from "./tps.js";
 
 /**
@@ -517,7 +518,7 @@ export function buildAgentOptions(
   resume: string | null,
 ): Options {
   const env = buildAgentEnv(params.token, params.agent);
-  const executable = agentSandboxAvailable() ? AGENT_WRAPPER : null;
+  const executable = agentSandboxAvailable() ? AGENT_WRAPPER : localClaudeExecutable();
   const builtInTools = [...ALLOWED_TOOLS];
   const allowedTools = [...builtInTools, ...(params.extraTools ?? [])];
 

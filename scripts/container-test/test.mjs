@@ -2,6 +2,7 @@
 // inside the image with the compose capability set. Version-agnostic where
 // possible so the same race phase can be pointed at the old image.
 // usage: node /test/test.mjs race <seconds> | functional
+import { load } from "./mod.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chownSync, chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
@@ -9,8 +10,8 @@ import path from "node:path";
 
 import { setprivFlags } from "./caps.mjs";
 
-const { prepareRuntimeDirs, ensureAgentDirs } = await import("/app/dist/privileges.js");
-const { collectUploads } = await import("/app/dist/uploads.js");
+const { prepareRuntimeDirs, ensureAgentDirs } = await load("privileges");
+const { collectUploads } = await load("uploads");
 
 const WS = "/app/workspaces";
 const STATE = "/app/agent-state";
@@ -254,7 +255,7 @@ if (phase === "functional") {
   check("second ensure is a no-op", st.uid === 20001 && st.gid === 0 && (st.mode & 0o7777) === 0o710);
 
   // read-only root filesystem sanity for the image itself
-  const ro = spawnSync("sh", ["-c", "touch /app/dist/.x 2>&1; echo $?"], { encoding: "utf8" });
+  const ro = spawnSync("sh", ["-c", "touch /app/.x 2>&1; echo $?"], { encoding: "utf8" });
   check("root filesystem is read-only (when run with --read-only)", process.env.EXPECT_READONLY !== "1" || /Read-only/.test(ro.stdout), ro.stdout.trim());
 
   // The real agent launcher still works under these flags, with the per-user dirs.

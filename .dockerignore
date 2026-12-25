@@ -13,5 +13,6 @@ secrets
 README.md
 slack-manifest.yaml
 docker-compose.yml
-scripts
+scripts/*
+!scripts/build.ts
 .claude

@@ -14,8 +14,8 @@ import {
   pluginsForRun,
   skillsListText,
   userSkillModelsAllowed,
-  USER_SKILLS_READER,
 } from "../src/skills.ts";
+import { HELPERS, helperArgv } from "../src/selfExec.ts";
 
 test("bundled skills: four original skills load from a local plugin directory with no hooks or MCP config", async () => {
   const dir = bundledPluginDir();
@@ -259,13 +259,14 @@ test("skills: the sandboxed reader returns the model: frontmatter too", async ()
       path.join(skillDir, "SKILL.md"),
       "---\nname: triage\ndescription: Triage\nmodel: claude-opus-5-5\n---\nbody\n",
     );
-    // The reader is the script the bot runs through setpriv as the user's uid;
-    // run it here with the same node to prove it reports `model`.
+    // The reader is the helper the bot runs through setpriv as the user's uid;
+    // run it here directly to prove it reports `model`.
+    const [command, ...args] = helperArgv(HELPERS.listSkills, [root]);
     const { execFile } = await import("node:child_process");
     const stdout = await new Promise<string>((resolve, reject) => {
       execFile(
-        process.execPath,
-        ["-e", USER_SKILLS_READER, root],
+        command!,
+        args,
         { timeout: 15_000 },
         (error, out) => (error ? reject(error) : resolve(out)),
       );

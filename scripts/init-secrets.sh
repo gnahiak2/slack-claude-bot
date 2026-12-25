@@ -7,7 +7,7 @@
 # Layout (all files mode 600, directory mode 700):
 #
 #   secrets/slack_bot_token    xoxb-…   bot user OAuth token
-#   secrets/slack_app_token    xapp-…   app-level token (connections:write)
+#   secrets/slack_signing_secret   Basic Information -> App Credentials
 #   secrets/encryption_keys    k1:<64 hex>   master key for users.json
 #
 # Optional (only for Slack's hosted MCP server, never required):
@@ -74,9 +74,9 @@ write_secret() {
     echo "init-secrets: wrote $target (mode 600)"
 }
 
-# read_token <env name> <expected prefix> <path>
-read_token() {
-    local name="$1" prefix="$2" target="$3"
+# read_value <env name> <hint> <regex> <path>
+read_value() {
+    local name="$1" hint="$2" pattern="$3" target="$4"
     if exists "$target" && [ "$FORCE" -ne 1 ]; then
         echo "init-secrets: keeping existing $(basename "$target")"
         return 0
@@ -84,7 +84,7 @@ read_token() {
 
     local value=""
     while :; do
-        printf '%s (%s): ' "$name" "$prefix" >&2
+        printf '%s (%s): ' "$name" "$hint" >&2
         IFS= read -rs value || true
         printf '\n' >&2
         value="${value#"${value%%[![:space:]]*}"}"
@@ -93,13 +93,10 @@ read_token() {
             echo "init-secrets: $name must not be empty" >&2
             continue
         fi
-        case "$value" in
-            "$prefix"*) ;;
-            *)
-                echo "init-secrets: $name must start with '$prefix'" >&2
-                continue
-                ;;
-        esac
+        if ! [[ "$value" =~ $pattern ]]; then
+            echo "init-secrets: $name does not look right (expected $hint)" >&2
+            continue
+        fi
         if printf '%s' "$value" | grep -q '[[:space:]]'; then
             echo "init-secrets: $name must not contain whitespace" >&2
             continue
@@ -110,8 +107,8 @@ read_token() {
     write_secret "$target" "$value"
 }
 
-read_token "SLACK_BOT_TOKEN" "xoxb-" "$SECRETS_DIR/slack_bot_token"
-read_token "SLACK_APP_TOKEN" "xapp-" "$SECRETS_DIR/slack_app_token"
+read_value "SLACK_BOT_TOKEN" "xoxb-…" "^xoxb-" "$SECRETS_DIR/slack_bot_token"
+read_value "SLACK_SIGNING_SECRET" "32 hex characters" "^[0-9a-fA-F]{32}\$" "$SECRETS_DIR/slack_signing_secret"
 
 if exists "$SECRETS_DIR/encryption_keys" && [ "$FORCE" -ne 1 ]; then
     echo "init-secrets: keeping existing encryption_keys"
@@ -121,7 +118,7 @@ else
 fi
 
 chmod 700 "$SECRETS_DIR"
-for file in slack_bot_token slack_app_token encryption_keys; do
+for file in slack_bot_token slack_signing_secret encryption_keys; do
     if [ -e "$SECRETS_DIR/$file" ]; then
         chmod 600 "$SECRETS_DIR/$file"
     fi

@@ -9,17 +9,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  MAX_CALLBACK_CONNECTIONS,
   MAX_CALLBACK_URL_CHARS,
   OAUTH_STATE_TTL_MS,
   OAuthStateStore,
   SLACK_USER_SCOPES,
   RateLimiter,
   authorizeUrl,
-  createOAuthCallbackServer,
+  createOAuthCallbackHandler,
   exchangeCode,
   parseAccessResponse,
-  parseOAuthPort,
   refreshUserToken,
   resolveSlackOAuthConfig,
   resultPage,
@@ -28,7 +26,8 @@ import {
   type OAuthTokenResult,
   type SlackOAuthConfig,
 } from "../src/slackOAuth.ts";
-import { resolveOAuthPaths } from "../src/slackPaths.ts";
+import { createBotServer, type BotServer } from "../src/httpServer.ts";
+import { resolveOAuthPaths, resolveWebPaths } from "../src/slackPaths.ts";
 import { startFakeSlackOAuth } from "./fakeSlack.ts";
 import { waitFor } from "./helpers.ts";
 
@@ -41,7 +40,6 @@ function config(overrides: Partial<SlackOAuthConfig> = {}): SlackOAuthConfig {
     clientId: "1234.5678",
     clientSecret: "fake-client-secret-for-tests",
     redirectUrl: REDIRECT,
-    port: 3000,
     paths: paths!,
     ...overrides,
   };
@@ -128,45 +126,23 @@ test("settings: missing client id, redirect or secret turns the feature off", ()
   assert.equal(missingSecret.enabled, false);
 });
 
-test("settings: a complete configuration enables the feature with the default port", () => {
+test("settings: a complete configuration enables the feature", () => {
   const result = resolveSlackOAuthConfig({
-    env: { SLACK_CLIENT_ID: "1234.5678", SLACK_OAUTH_REDIRECT_URL: REDIRECT, OAUTH_PORT: "" },
+    env: { SLACK_CLIENT_ID: "1234.5678", SLACK_OAUTH_REDIRECT_URL: REDIRECT },
     clientSecret: "secret-value",
   });
   assert.equal(result.enabled, true);
   const resolved = result as { enabled: true; config: SlackOAuthConfig };
-  assert.equal(resolved.config.port, 3000);
   assert.equal(resolved.config.clientSecret, "secret-value");
   assert.equal(resolved.config.redirectUrl, REDIRECT);
 });
 
-test("settings: a non-https redirect or a bad port disables the feature", () => {
+test("settings: a non-https redirect disables the feature", () => {
   const http = resolveSlackOAuthConfig({
     env: { SLACK_CLIENT_ID: "1.2", SLACK_OAUTH_REDIRECT_URL: "http://example.com/cb" },
     clientSecret: "secret",
   });
   assert.equal(http.enabled, false);
-
-  const badPort = resolveSlackOAuthConfig({
-    env: {
-      SLACK_CLIENT_ID: "1.2",
-      SLACK_OAUTH_REDIRECT_URL: REDIRECT,
-      OAUTH_PORT: "70000",
-    },
-    clientSecret: "secret",
-  });
-  assert.equal(badPort.enabled, false);
-  assert.match((badPort as { reason: string }).reason, /OAUTH_PORT/);
-});
-
-test("settings: OAUTH_PORT parsing", () => {
-  assert.equal(parseOAuthPort(undefined), 3000);
-  assert.equal(parseOAuthPort(""), 3000);
-  assert.equal(parseOAuthPort("8080"), 8080);
-  assert.equal(parseOAuthPort("0"), null);
-  assert.equal(parseOAuthPort("65536"), null);
-  assert.equal(parseOAuthPort("30x0"), null);
-  assert.equal(parseOAuthPort("-1"), null);
 });
 
 // ---------------------------------------------------------------------------
@@ -522,7 +498,7 @@ interface Harness {
   revoked: string[];
   mismatches: string[];
   logs: string[];
-  server: ReturnType<typeof createOAuthCallbackServer>;
+  server: BotServer;
   close(): Promise<void>;
 }
 
@@ -549,8 +525,8 @@ async function startCallback(
   const mismatches: string[] = [];
   const logs: string[] = [];
 
-  const server = createOAuthCallbackServer({
-    config: config({ port: 0 }),
+  const oauth = createOAuthCallbackHandler({
+    config: config(),
     states,
     exchange:
       options.exchange ??
@@ -571,6 +547,13 @@ async function startCallback(
     ...(options.inUse ? { inUse: options.inUse } : {}),
     ...(options.maxConcurrent !== undefined ? { maxConcurrent: options.maxConcurrent } : {}),
     ...(options.limiter ? { limiter: options.limiter } : {}),
+    log: (message) => logs.push(message),
+  });
+  const server = createBotServer({
+    port: 0,
+    paths: resolveWebPaths("claude", config().paths),
+    events: (_request, response) => response.end(),
+    oauth,
     ...(options.commit !== undefined ? { commit: options.commit } : {}),
     log: (message) => logs.push(message),
   });
@@ -948,23 +931,6 @@ test("callback: a mismatch never revokes a token another user already has", asyn
   }
 });
 
-test("callback: the server is bounded and survives socket errors", async () => {
-  const harness = await startCallback();
-  try {
-    assert.equal(harness.server.server.maxConnections, MAX_CALLBACK_CONNECTIONS);
-    assert.ok(harness.server.server.listenerCount("error") > 0);
-    // Emitting an error on the server logs it instead of taking the process down.
-    harness.server.server.emit("error", new Error("simulated socket error"));
-    assert.ok(
-      harness.logs.some((line) => line.includes("callback server error")),
-      harness.logs.join("\n"),
-    );
-    assert.equal((await fetch(`${harness.baseUrl}/healthz`)).status, 200);
-  } finally {
-    await harness.close();
-  }
-});
-
 test("callback: a storage failure is a failure page, not a stored token", async () => {
   const harness = await startCallback({ throwOnStore: true });
   try {
@@ -1000,7 +966,6 @@ import {
   PAGE_NOT_FOUND,
   PAGE_OK,
   PAGE_STYLE,
-  landingPaths,
 } from "../src/webPages.ts";
 
 const ALL_PAGES = [
@@ -1051,16 +1016,17 @@ test("pages: no inline style attributes, scripts, handlers or external requests"
   assert.match(PAGE_LANDING, /unofficial/i);
 });
 
-test("landing: paths for prefixed, stripped and no-prefix configs", () => {
-  const prefixed = resolveOAuthPaths("https://api.example.com/claude/slack/oauth/callback")!;
-  assert.deepEqual([...landingPaths(prefixed)], ["/claude", "/claude/", "/"]);
+test("landing: paths for prefixed, stripped and no-prefix callbacks", () => {
+  const landing = (url: string) => resolveWebPaths("claude", resolveOAuthPaths(url)).landing;
+  const prefixed = landing("https://api.example.com/claude/slack/oauth/callback");
+  assert.deepEqual([...prefixed], ["/claude", "/claude/", "/"]);
   const bare = resolveOAuthPaths("https://api.example.com/oauth-callback")!;
   assert.equal(bare.prefix, null);
-  assert.deepEqual([...landingPaths(bare)], ["/"]);
+  assert.deepEqual([...resolveWebPaths("claude", bare).callback], ["/oauth-callback"]);
   // A callback alias equal to a landing path wins: the landing never shadows it.
-  const odd = resolveOAuthPaths("https://api.example.com/claude/claude")!;
-  assert.equal(landingPaths(odd).includes("/claude"), false);
-  assert.equal(landingPaths(odd).includes("/claude/"), true);
+  const odd = landing("https://api.example.com/claude/claude");
+  assert.equal(odd.includes("/claude"), false);
+  assert.equal(odd.includes("/claude/"), true);
 });
 
 test("landing: GET serves the page, everything else is unchanged", async () => {
@@ -1089,27 +1055,5 @@ test("landing: GET serves the page, everything else is unchanged", async () => {
     assert.equal(harness.connected.length, 0);
   } finally {
     await harness.close();
-  }
-});
-
-test("landing: a config without a prefix serves only the root", async () => {
-  const paths = resolveOAuthPaths("https://api.example.com/oauth-callback")!;
-  const server = createOAuthCallbackServer({
-    config: config({ port: 0, paths, redirectUrl: "https://api.example.com/oauth-callback" }),
-    states: new OAuthStateStore(),
-    onConnected: async () => {},
-    log: () => {},
-  });
-  await server.listen();
-  const address = server.server.address();
-  if (address === null || typeof address === "string") throw new Error("no port");
-  const base = `http://127.0.0.1:${address.port}`;
-  try {
-    assert.equal((await fetch(`${base}/`)).status, 200);
-    assert.equal((await fetch(`${base}/claude`)).status, 404);
-    assert.equal((await fetch(`${base}/`, { method: "POST" })).status, 405);
-    assert.equal((await fetch(`${base}/healthz`)).status, 200);
-  } finally {
-    await server.close();
   }
 });

@@ -14,7 +14,7 @@ import {
  * The bot is root, and the agent uid owns its workspace and agent-state/<uid>:
  * it can rename, replace and symlink anything in there at any moment. Root
  * therefore never creates, writes, chowns, chmods or walks anything beneath
- * those directories. Instead the bot spawns `agentFsCli.js` as the user's own
+ * those directories. Instead the bot spawns the file helper as the user's own
  * uid (same setpriv flags as claude-as-agent, see privileges.runAsAgent) and
  * these functions run there. As that uid the kernel enforces permissions, so a
  * swapped symlink can only ever point at things the user can already reach.

@@ -77,7 +77,7 @@ export interface OpenedCredential {
  * Parse ENCRYPTION_KEY for `ALLOW_INSECURE_ENV_SECRETS=1` local development.
  *
  * The supported deployment path is a keys file (see keys.ts); this only exists
- * so `npm run dev` works without /run/secrets. Accepts 64 hex chars or base64
+ * so `bun run dev` works without /run/secrets. Accepts 64 hex chars or base64
  * that decodes to exactly 32 bytes.
  */
 export function loadEncryptionKey(raw: string | undefined): Buffer {

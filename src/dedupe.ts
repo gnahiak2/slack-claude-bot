@@ -4,8 +4,8 @@ import { Mutex, loadStoreData, readJsonFile, writeJsonAtomic } from "./store.js"
  * Duplicate-delivery guard for Slack events.
  *
  * The same Slack message can reach the bot more than once: an @mention inside a
- * DM fires both `app_mention` and `message.im`, Socket Mode redelivers on
- * `retry_attempt`, and Bolt can replays events after an unclean shutdown. The
+ * DM fires both `app_mention` and `message.im`, Slack resends a delivery
+ * it got no timely answer to, and Bolt can replays events after an unclean shutdown. The
  * key is `<channel>:<message ts>`, which is identical for every one of those.
  *
  * Claims live in memory (synchronous, so two concurrent deliveries cannot both

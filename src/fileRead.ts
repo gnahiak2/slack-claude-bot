@@ -23,6 +23,7 @@ import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 
 import { setprivCapabilityArgs } from "./agentCaps.js";
+import { HELPERS, helperArgv } from "./selfExec.js";
 
 /** Slack accepts 25 MB uploads on most plans; the read is capped here too. */
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -66,37 +67,6 @@ export function resolveWorkspacePath(
 
   return { ok: true, path: candidate, name: path.basename(candidate) };
 }
-
-/**
- * The reader that runs as the requester's uid. It re-checks containment on the
- * real path (so a symlink cannot escape), refuses anything that is not a
- * regular file, refuses files over the cap, and writes the bytes to stdout.
- *
- * Exit codes: 3 unreadable/changed, 4 outside the workspace, 5 not a regular
- * file, 6 too large.
- */
-const READER_SCRIPT = [
-  'const fs=require("node:fs"),path=require("node:path");',
-  "const a=process.argv.slice(1),target=a[0],root=a[1],max=Number(a[2]);",
-  "const fail=(c)=>{process.exit(c)};",
-  "try{",
-  "const realRoot=fs.realpathSync(root);",
-  "const real=fs.realpathSync(target);",
-  "const rel=path.relative(realRoot,real);",
-  'if(rel.length===0||rel.startsWith("..")||path.isAbsolute(rel))fail(4);',
-  "const st=fs.statSync(real);",
-  "if(!st.isFile())fail(5);",
-  "if(st.size>max)fail(6);",
-  "const fd=fs.openSync(real,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW||0));",
-  "const buf=Buffer.alloc(Math.min(max+1,st.size+1));",
-  "let total=0;",
-  "while(total<buf.length){const n=fs.readSync(fd,buf,total,buf.length-total,null);if(n<=0)break;total+=n;}",
-  "fs.closeSync(fd);",
-  "if(total>max)fail(6);",
-  "if(total!==st.size)fail(3);",
-  "fs.writeSync(1,buf.subarray(0,total));",
-  "}catch(e){fail(3)}",
-].join("");
 
 /** Environment for the reader: no tokens, no HOME, no config dirs. */
 const READER_ENV = {
@@ -203,12 +173,7 @@ function readAsUid(input: ReadTarget & { uid: number }): Promise<FileReadResult>
         ...setprivCapabilityArgs(),
         "--no-new-privs",
         "--",
-        process.execPath,
-        "-e",
-        READER_SCRIPT,
-        input.target,
-        input.root,
-        String(input.maxBytes),
+        ...helperArgv(HELPERS.readFile, [input.target, input.root, String(input.maxBytes)]),
       ],
       {
         env: READER_ENV,

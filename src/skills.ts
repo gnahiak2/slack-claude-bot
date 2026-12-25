@@ -31,6 +31,7 @@ import {
 } from "./models.js";
 import { agentSandboxAvailable, agentStateDir } from "./privileges.js";
 import { SETPRIV_BINARY } from "./fileRead.js";
+import { HELPERS, helperArgv } from "./selfExec.js";
 
 export const BUNDLED_PLUGIN_NAME = "slack-skills";
 export const DEFAULT_BUNDLED_PLUGIN_DIR = "/app/plugins/slack-skills";
@@ -327,32 +328,6 @@ export async function pluginsForRun(args: {
   return plugins;
 }
 
-export const USER_SKILLS_READER = [
-  'const fs=require("node:fs"),path=require("node:path");',
-  "const root=process.argv[1];",
-  "let entries=[];",
-  "try{entries=fs.readdirSync(root,{withFileTypes:true})}catch{process.exit(0)}",
-  "const out=[];",
-  "for(const e of entries.sort((a,b)=>a.name.localeCompare(b.name))){",
-  " if(!e.isDirectory()||out.length>=50)continue;",
-  " try{const buf=fs.readFileSync(path.join(root,e.name,'SKILL.md'));",
-  " const md=buf.subarray(0,16384).toString('utf8');",
-  " let name=e.name,desc='',model='';",
-  " const m=/^---\\s*\\r?\\n([\\s\\S]*?)\\r?\\n---/.exec(md);",
-  " if(m){for(const line of m[1].split(/\\r?\\n/)){",
-  "  const f=/^\\s*([A-Za-z0-9_-]+)\\s*:\\s*(.*)\\s*$/.exec(line); if(!f)continue;",
-  "  const k=f[1].toLowerCase();let v=f[2].trim();",
-  "  if((v.startsWith('\"')&&v.endsWith('\"'))||(v.startsWith(\"'\")&&v.endsWith(\"'\")))v=v.slice(1,-1);",
-  "  if(k==='name'&&v.length>0)name=v.slice(0,80);",
-  "  if(k==='description'&&v.length>0)desc=v.slice(0,300);",
-  "  if(k==='model'&&v.length>0)model=v.slice(0,100);",
-  " }}",
-  " out.push({name:name.replace(/[\\u0000-\\u001f\\u007f]/g,'').trim()||e.name,description:desc.replace(/[\\u0000-\\u001f\\u007f]/g,'').trim(),model:model.replace(/[\\u0000-\\u001f\\u007f]/g,'').trim(),source:'user'});",
-  " }catch{}",
-  "}",
-  "process.stdout.write(JSON.stringify(out));",
-].join("");
-
 /** List a user's workspace skills as that user's uid (the bot cannot read the workspace). */
 export async function listUserSkills(args: {
   workspaceDir: string;
@@ -402,10 +377,7 @@ export async function listUserSkills(args: {
         ...setprivCapabilityArgs(),
         "--no-new-privs",
         "--",
-        process.execPath,
-        "-e",
-        USER_SKILLS_READER,
-        root,
+        ...helperArgv(HELPERS.listSkills, [root]),
       ],
       {
         env: { PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8", LC_ALL: "C.UTF-8" },

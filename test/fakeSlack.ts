@@ -1,7 +1,7 @@
 /**
  * Fakes for the Slack OAuth endpoints and Slack's hosted MCP server.
  *
- * Not matched by `tsx --test test/*.test.ts`, so nothing here is a test.
+ * Not a `*.test.ts` file, so nothing here is a test.
  * Everything runs on 127.0.0.1 with an ephemeral port; no real Slack token is
  * ever used (the strings are deliberately unlike real token formats).
  */
