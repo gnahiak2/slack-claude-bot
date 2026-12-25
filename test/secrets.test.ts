@@ -11,7 +11,7 @@ import {
   readSecretFile,
   resolveSecretPath,
 } from "../src/secrets.ts";
-import { hexKey } from "./helpers.ts";
+import { FAKE_SIGNING_SECRET, hexKey } from "./helpers.ts";
 
 async function tempDir(): Promise<string> {
   return fs.mkdtemp(path.join(tmpdir(), "scb-secrets-"));
@@ -94,10 +94,10 @@ test("plain secret env vars are refused", async () => {
   const dir = await tempDir();
   const env = {
     SLACK_BOT_TOKEN: "xoxb-env-token-value",
-    SLACK_APP_TOKEN: "xapp-env-token-value",
+    SLACK_SIGNING_SECRET: FAKE_SIGNING_SECRET,
     ENCRYPTION_KEY: hexKey(1),
     SLACK_BOT_TOKEN_FILE: path.join(dir, "absent-bot"),
-    SLACK_APP_TOKEN_FILE: path.join(dir, "absent-app"),
+    SLACK_SIGNING_SECRET_FILE: path.join(dir, "absent-signing"),
     ENCRYPTION_KEYS_FILE: path.join(dir, "absent-keys"),
   };
 
@@ -107,6 +107,7 @@ test("plain secret env vars are refused", async () => {
   } catch (err) {
     const message = (err as Error).message;
     assert.match(message, /SLACK_BOT_TOKEN/);
+    assert.match(message, /SLACK_SIGNING_SECRET/);
     assert.match(message, /ENCRYPTION_KEY/);
     assert.match(message, /secrets must come from files/);
     // Never echo a value.
@@ -120,10 +121,10 @@ test("ALLOW_INSECURE_ENV_SECRETS=1 allows env secrets for local dev, loudly", as
   const env = {
     ALLOW_INSECURE_ENV_SECRETS: "1",
     SLACK_BOT_TOKEN: "xoxb-env-token-value",
-    SLACK_APP_TOKEN: "xapp-env-token-value",
+    SLACK_SIGNING_SECRET: FAKE_SIGNING_SECRET,
     ENCRYPTION_KEY: hexKey(1),
     SLACK_BOT_TOKEN_FILE: path.join(dir, "absent-bot"),
-    SLACK_APP_TOKEN_FILE: path.join(dir, "absent-app"),
+    SLACK_SIGNING_SECRET_FILE: path.join(dir, "absent-signing"),
     ENCRYPTION_KEYS_FILE: path.join(dir, "absent-keys"),
   };
 
@@ -133,7 +134,7 @@ test("ALLOW_INSECURE_ENV_SECRETS=1 allows env secrets for local dev, loudly", as
   });
 
   assert.equal(secrets.slackBotToken, "xoxb-env-token-value");
-  assert.equal(secrets.slackAppToken, "xapp-env-token-value");
+  assert.equal(secrets.slackSigningSecret, FAKE_SIGNING_SECRET);
   assert.equal(secrets.keys.active.id, "k1");
   assert.equal(secrets.insecureEnvSecrets, true);
   assert.ok(warnings.some((m) => /WARNING: ALLOW_INSECURE_ENV_SECRETS/.test(m)));
@@ -142,14 +143,14 @@ test("ALLOW_INSECURE_ENV_SECRETS=1 allows env secrets for local dev, loudly", as
 test("a token with the wrong prefix is rejected without echoing it", async () => {
   const dir = await tempDir();
   const bad = await writeSecret(dir, "bot", "not-a-slack-token", 0o600);
-  const app = await writeSecret(dir, "app", "xapp-test-token", 0o600);
+  const signing = await writeSecret(dir, "signing", FAKE_SIGNING_SECRET, 0o600);
   const keys = await writeSecret(dir, "keys", keysFileContent(["k1"]), 0o600);
 
   try {
     await loadRuntimeSecrets({
       env: {
         SLACK_BOT_TOKEN_FILE: bad,
-        SLACK_APP_TOKEN_FILE: app,
+        SLACK_SIGNING_SECRET_FILE: signing,
         ENCRYPTION_KEYS_FILE: keys,
       },
       log: () => undefined,
@@ -211,20 +212,35 @@ test("loadKeyRing: an empty keys file is rejected", async () => {
 test("loadRuntimeSecrets: full file-based load", async () => {
   const dir = await tempDir();
   const bot = await writeSecret(dir, "bot", "xoxb-test-token\n", 0o600);
-  const app = await writeSecret(dir, "app", "xapp-test-token\n", 0o600);
+  const signing = await writeSecret(dir, "signing", `${FAKE_SIGNING_SECRET}\n`, 0o600);
   const keys = await writeSecret(dir, "keys", keysFileContent(["k1", "k2"]), 0o600);
 
   const secrets = await loadRuntimeSecrets({
     env: {
       SLACK_BOT_TOKEN_FILE: bot,
-      SLACK_APP_TOKEN_FILE: app,
+      SLACK_SIGNING_SECRET_FILE: signing,
       ENCRYPTION_KEYS_FILE: keys,
     },
     log: () => undefined,
   });
 
   assert.equal(secrets.slackBotToken, "xoxb-test-token");
-  assert.equal(secrets.slackAppToken, "xapp-test-token");
+  assert.equal(secrets.slackSigningSecret, FAKE_SIGNING_SECRET);
   assert.equal(secrets.keys.active.id, "k2");
   assert.equal(secrets.insecureEnvSecrets, false);
+});
+
+test("a signing secret of the wrong shape is rejected without echoing it", async () => {
+  const dir = await tempDir();
+  const env = {
+    SLACK_BOT_TOKEN_FILE: await writeSecret(dir, "bot", "xoxb-test-token", 0o600),
+    // The likely mistake: the old app-level token in the new file.
+    SLACK_SIGNING_SECRET_FILE: await writeSecret(dir, "signing", ["xapp", "1", "A1", "2", "abc"].join("-"), 0o600),
+    ENCRYPTION_KEYS_FILE: await writeSecret(dir, "keys", keysFileContent(["k1"]), 0o600),
+  };
+  await assert.rejects(loadRuntimeSecrets({ env, log: () => undefined }), (err: Error) => {
+    assert.match(err.message, /does not look like a Slack signing secret.*Basic Information/);
+    assert.equal(err.message.includes("xapp-1"), false);
+    return true;
+  });
 });

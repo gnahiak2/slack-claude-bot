@@ -1,5 +1,5 @@
 /**
- * Test helpers. Not matched by `tsx --test test/*.test.ts`, so nothing here is
+ * Test helpers. Not a `*.test.ts` file, so nothing here is
  * registered as a test.
  */
 
@@ -43,3 +43,6 @@ export async function waitFor(
     });
   }
 }
+
+/** The right shape for a Slack signing secret, and obviously test material. */
+export const FAKE_SIGNING_SECRET = hexKey(5).slice(0, 32);

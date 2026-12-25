@@ -146,7 +146,7 @@ test("manifest: it parses and keeps the existing app surface", () => {
   ]);
 
   const settings = section(root, "settings");
-  assert.equal(settings.socket_mode_enabled, true);
+  assert.equal(settings.socket_mode_enabled, false);
   assert.equal(settings.org_deploy_enabled, false);
 });
 
@@ -256,4 +256,16 @@ test("manifest: events cover the agent view and the existing surfaces", () => {
   ]) {
     assert.ok((events as string[]).includes(event), `bot event ${event}`);
   }
+});
+
+test("manifest: everything Slack sends goes to the one signed HTTP endpoint", () => {
+  const root = manifest();
+  const url = "https://example.com/claude/slack/events";
+  const settings = section(root, "settings");
+  assert.equal(settings.socket_mode_enabled, false);
+  assert.equal(section(settings, "event_subscriptions").request_url, url);
+  assert.equal(section(settings, "interactivity").request_url, url);
+  const commands = section(root, "features").slash_commands as Array<{ [key: string]: Yaml }>;
+  assert.ok(commands.length > 0);
+  for (const command of commands) assert.equal(command.url, url, String(command.command));
 });

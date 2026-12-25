@@ -475,7 +475,7 @@ export class UserStore {
 
   /**
    * Re-encrypt every readable record with the active key. Used by
-   * `npm run rotate-keys`; the bot also does this lazily per user on read.
+   * `bun run rotate-keys`; the bot also does this lazily per user on read.
    *
    * Undecryptable records are left untouched and counted, never printed.
    */

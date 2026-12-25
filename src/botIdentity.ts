@@ -54,8 +54,25 @@ export function canPinWorkspace(identity: { teamId: string }): boolean {
 export const IDENTITY_ATTEMPTS = 3;
 export const IDENTITY_RETRY_MS = 500;
 
+/** `auth.test` errors that mean the bot token itself will never work. */
+const REJECTED_TOKEN_ERRORS: ReadonlySet<string> = new Set([
+  "invalid_auth",
+  "not_authed",
+  "account_inactive",
+  "token_revoked",
+  "token_expired",
+]);
+
+/** True when Slack answered and refused the token, as opposed to being unreachable. */
+function isRejectedToken(error: unknown): boolean {
+  const code = (error as { data?: { error?: unknown } } | null)?.data?.error;
+  return typeof code === "string" && REJECTED_TOKEN_ERRORS.has(code);
+}
+
 /**
- * Ask for the identity up to `attempts` times. A failure is not fatal: the
+ * Ask for the identity up to `attempts` times. A refused token is thrown: over
+ * HTTP nothing else at startup would notice it, and the bot would look healthy
+ * without being able to answer. Any other failure is not fatal: the
  * caller keeps whatever it already knew and can ask again later (that is how
  * `createConnectUrl` recovers without a restart).
  */
@@ -72,7 +89,8 @@ export async function fetchBotIdentity(args: {
     args.sleep ??
     ((ms: number): Promise<void> =>
       new Promise((resolve) => {
-        setTimeout(resolve, ms).unref?.();
+        // Not unref'd: at startup nothing else keeps the process alive yet.
+        setTimeout(resolve, ms);
       }));
 
   let last: BotIdentity = { ...UNKNOWN_IDENTITY };
@@ -85,6 +103,7 @@ export async function fetchBotIdentity(args: {
         `auth.test answered without a team id (attempt ${attempt}/${attempts}); retrying`,
       );
     } catch (error) {
+      if (isRejectedToken(error)) throw error;
       args.log?.(
         `auth.test failed (attempt ${attempt}/${attempts}): ${
           error instanceof Error ? error.message : "unknown error"

@@ -14,6 +14,11 @@
  * unchanged. With a single redirect URL configured, Slack accepts it as-is.
  */
 
+/** Where Slack sends events, interactivity and slash commands. */
+export const EVENTS_PATH = "/slack/events";
+/** The public prefix when PUBLIC_PATH_PREFIX is not set. */
+export const DEFAULT_PATH_PREFIX = "claude";
+
 export interface SlackOAuthPaths {
   /** Exactly the path of SLACK_OAUTH_REDIRECT_URL. */
   callbackPath: string;
@@ -67,6 +72,7 @@ export function resolveOAuthPaths(redirectUrl: string): SlackOAuthPaths | null {
   const acceptedCallbackPaths = callbackAliasPath === null ? [callbackPath] : [callbackPath, callbackAliasPath];
   if (acceptedCallbackPaths.some((path) => healthPaths.includes(path))) return null;
   if (callbackPath === "/healthz") return null;
+  if (acceptedCallbackPaths.some((path) => path.endsWith(EVENTS_PATH))) return null;
 
   return {
     callbackPath,
@@ -75,4 +81,39 @@ export function resolveOAuthPaths(redirectUrl: string): SlackOAuthPaths | null {
     healthPaths,
     prefix,
   };
+}
+
+/** Every path the bot's HTTP port answers. */
+export interface WebPaths {
+  events: readonly string[];
+  callback: readonly string[];
+  health: readonly string[];
+  landing: readonly string[];
+}
+
+/** `PUBLIC_PATH_PREFIX`: one path segment, with or without slashes. */
+export function parsePathPrefix(raw: string | undefined): string {
+  const value = (raw ?? "").trim().replace(/^\/+|\/+$/g, "");
+  if (value.length === 0) return DEFAULT_PATH_PREFIX;
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) {
+    throw new Error("PUBLIC_PATH_PREFIX must be one path segment (letters, digits, - and _)");
+  }
+  return value;
+}
+
+/**
+ * The routes for a public prefix, plus the OAuth callback's own prefix when that
+ * feature is on. Each one also exists without the prefix.
+ */
+export function resolveWebPaths(prefix: string, oauth: SlackOAuthPaths | null): WebPaths {
+  const prefixes = [...new Set([prefix, oauth?.prefix ?? prefix])];
+  const both = (path: string): string[] => [...prefixes.map((p) => `/${p}${path}`), path];
+  const callback = oauth?.acceptedCallbackPaths ?? [];
+  const events = both(EVENTS_PATH);
+  const health = both("/healthz");
+  const taken = new Set([...callback, ...events, ...health]);
+  const landing = [...prefixes.flatMap((p) => [`/${p}`, `/${p}/`]), "/"].filter(
+    (path) => !taken.has(path),
+  );
+  return { events, callback, health, landing };
 }

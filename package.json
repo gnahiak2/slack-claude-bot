@@ -6,15 +6,16 @@
   "type": "module",
   "description": "Slack bot that talks to Claude via the Claude Agent SDK, with per-user credentials.",
   "engines": {
-    "node": ">=20"
+    "bun": ">=1.4.5"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "start": "node dist/index.js",
-    "dev": "tsx watch src/index.ts",
-    "test": "tsx --test test/*.test.ts",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "rotate-keys": "node dist/rotateKeys.js"
+    "build": "bun scripts/build.ts",
+    "start": "./dist/slack-claude-bot",
+    "dev": "bun --watch src/main.ts",
+    "test": "bun test --parallel=4",
+    "typecheck": "tsc -p tsconfig.json",
+    "rotate-keys": "bun src/main.ts rotate-keys",
+    "test:compiled": "BOT_EXECUTABLE=dist/slack-claude-bot bun test --parallel=4 selfExec slackHttp startup legacyManifest"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.346",
@@ -23,10 +24,9 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@types/bun": "1.4",
     "@types/node": "^22.10.0",
-    "@types/ws": "^8.18.2",
-    "tsx": "^4.19.0",
-    "typescript": "^7.0.2",
-    "ws": "^8.23.2"
-  }
+    "typescript": "^7.0.2"
+  },
+  "packageManager": "bun@1.4.5"
 }

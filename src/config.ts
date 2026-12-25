@@ -43,6 +43,7 @@ import {
   type ShowCostMode,
 } from "./stats.js";
 import { parseActivitySteps, parseBooleanFlag } from "./live.js";
+import { parsePathPrefix } from "./slackPaths.js";
 
 export interface RuntimeConfig {
   /** Resolved DATA_DIR (default `data` relative to the working directory). */
@@ -69,6 +70,10 @@ export interface RuntimeConfig {
   autoClassifierModel: string | undefined;
   /** Optional Slack Web API base URL (tests/proxies); undefined means Slack. */
   slackApiUrl: string | undefined;
+  /** The one HTTP port: Slack events, health and the OAuth callback. */
+  httpPort: number;
+  /** First segment of the public URL, which a proxy may or may not strip. */
+  pathPrefix: string;
   shutdownWaitMs: number;
   /**
    * The commit Coolify reports for this deployment, or null when
@@ -95,6 +100,21 @@ export function parseLogLevel(raw: string | undefined): LogLevel {
     default:
       return LogLevel.INFO;
   }
+}
+
+export const DEFAULT_HTTP_PORT = 3000;
+
+/**
+ * `OAUTH_PORT`: the HTTP port for Slack events, health and the OAuth callback
+ * (the name predates the first two). A bad value stops startup, because a bot
+ * on the wrong port receives nothing.
+ */
+export function parseHttpPort(raw: string | undefined): number {
+  const value = (raw ?? "").trim();
+  if (value.length === 0) return DEFAULT_HTTP_PORT;
+  const port = /^\d{1,5}$/.test(value) ? Number.parseInt(value, 10) : 0;
+  if (port < 1 || port > 65535) throw new Error("OAUTH_PORT is not a port number (1-65535)");
+  return port;
 }
 
 /** Parse the whole startup configuration. Throws on invalid model settings. */
@@ -143,6 +163,8 @@ export function parseRuntimeConfig(
     autoClassifierModel:
       autoClassifierModel.length > 0 ? autoClassifierModel : undefined,
     slackApiUrl: slackApiUrl.length > 0 ? slackApiUrl : undefined,
+    httpPort: parseHttpPort(env.OAUTH_PORT),
+    pathPrefix: parsePathPrefix(env.PUBLIC_PATH_PREFIX),
     shutdownWaitMs: parseShutdownWaitMs(env.SHUTDOWN_WAIT_MS),
     commit: parseCommit(env.SOURCE_COMMIT),
   };

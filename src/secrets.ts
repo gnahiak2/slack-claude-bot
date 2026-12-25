@@ -20,7 +20,7 @@ import {
  * Plain secret environment variables are refused: an env var shows up in
  * `docker inspect`, in `/proc/<pid>/environ` and in child processes, which is
  * exactly what this module exists to avoid. `ALLOW_INSECURE_ENV_SECRETS=1`
- * re-enables them for local `npm run dev` and logs a loud warning.
+ * re-enables them for local `bun run dev` and logs a loud warning.
  */
 
 export interface SecretOptions {
@@ -30,7 +30,7 @@ export interface SecretOptions {
 
 export interface LoadedSecrets {
   slackBotToken: string;
-  slackAppToken: string;
+  slackSigningSecret: string;
   keys: KeyRing;
   /** True when at least one secret came from a plain env var (dev only). */
   insecureEnvSecrets: boolean;
@@ -39,13 +39,14 @@ export interface LoadedSecrets {
 /** Env vars that must never carry a secret in a deployment. */
 export const PLAINTEXT_SECRET_ENV_KEYS = [
   "SLACK_BOT_TOKEN",
-  "SLACK_APP_TOKEN",
+  "SLACK_SIGNING_SECRET",
   "ENCRYPTION_KEY",
 ] as const;
 
 const DEFAULT_SECRETS_DIR = "/run/secrets";
 const BOT_TOKEN_PREFIX = "xoxb-";
-const APP_TOKEN_PREFIX = "xapp-";
+const SIGNING_SECRET_HELP =
+  "see the Slack app's Basic Information -> App Credentials -> Signing Secret";
 
 export function parseInsecureEnvSecrets(env: NodeJS.ProcessEnv): boolean {
   return /^(1|true|yes|on)$/i.test((env.ALLOW_INSECURE_ENV_SECRETS ?? "").trim());
@@ -225,7 +226,8 @@ async function readSecret(
     throw new Error(
       `${envKey}: secret file ${path} not found ` +
         "(create it with scripts/init-secrets.sh, or set " +
-        `${envKey}_FILE)`,
+        `${envKey}_FILE)` +
+        (envKey === "SLACK_SIGNING_SECRET" ? `; ${SIGNING_SECRET_HELP}` : ""),
     );
   }
 
@@ -244,9 +246,9 @@ async function readSecret(
   return { value: fromEnv, source: "env", path };
 }
 
-async function loadSlackToken(
-  envKey: "SLACK_BOT_TOKEN" | "SLACK_APP_TOKEN",
-  prefix: string,
+async function loadSlackSecret(
+  envKey: "SLACK_BOT_TOKEN" | "SLACK_SIGNING_SECRET",
+  validate: (value: string) => string | null,
   opts: SecretOptions,
 ): Promise<{ value: string; insecure: boolean }> {
   const env = opts.env ?? process.env;
@@ -259,16 +261,23 @@ async function loadSlackToken(
     log: opts.log ?? (() => undefined),
   });
 
-  const problem = validateSlackToken(secret.value, prefix);
+  const problem = validate(secret.value);
   if (problem !== null) {
     // Never echo the value; the source path is enough to fix it.
     throw new Error(
       `${envKey}: ${secret.source === "file" ? secret.path : "environment"} ` +
-        `does not look like a Slack token: ${problem}`,
+        problem,
     );
   }
 
   return { value: secret.value, insecure: secret.source === "env" };
+}
+
+/** Slack's signing secret is 32 hex characters; a token pasted by mistake is not. */
+function signingSecretProblem(value: string): string | null {
+  return /^[0-9a-f]{32}$/i.test(value)
+    ? null
+    : `does not look like a Slack signing secret (32 hex characters; ${SIGNING_SECRET_HELP})`;
 }
 
 /** Load and validate the master keys file. */
@@ -345,15 +354,22 @@ async function insecureKeyRingFromEnv(
 export async function loadRuntimeSecrets(
   opts: SecretOptions = {},
 ): Promise<LoadedSecrets> {
-  const bot = await loadSlackToken("SLACK_BOT_TOKEN", BOT_TOKEN_PREFIX, opts);
-  const app = await loadSlackToken("SLACK_APP_TOKEN", APP_TOKEN_PREFIX, opts);
+  const bot = await loadSlackSecret(
+    "SLACK_BOT_TOKEN",
+    (value) => {
+      const problem = validateSlackToken(value, BOT_TOKEN_PREFIX);
+      return problem === null ? null : `does not look like a Slack token: ${problem}`;
+    },
+    opts,
+  );
+  const signing = await loadSlackSecret("SLACK_SIGNING_SECRET", signingSecretProblem, opts);
   const keys = await loadKeyRing(opts);
 
   return {
     slackBotToken: bot.value,
-    slackAppToken: app.value,
+    slackSigningSecret: signing.value,
     keys,
-    insecureEnvSecrets: bot.insecure || app.insecure,
+    insecureEnvSecrets: bot.insecure || signing.insecure,
   };
 }
 

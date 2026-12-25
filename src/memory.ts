@@ -503,7 +503,7 @@ export class MemoryStore {
 
   /**
    * Re-encrypt every readable note with the active key. Used by
-   * `npm run rotate-keys`; unreadable or legacy notes are left untouched and
+   * `bun run rotate-keys`; unreadable or legacy notes are left untouched and
    * counted. Scope bindings (AAD) are preserved.
    */
   async rotateAll(): Promise<RotationReport> {

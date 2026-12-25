@@ -1,14 +1,15 @@
 import { MAX_FILE_BYTES } from "./uploads.js";
+import { refuseRoot } from "./selfExec.js";
 import { prepareState, prepareWorkspace, putUpload } from "./agentFsOps.js";
 
 /**
- * Entry point of the per-user helper. The bot starts it through setpriv as the
+ * The per-user file helper (`__agent-fs`). The bot starts it through setpriv as the
  * Slack user's uid (never as root), with no shell, a minimal environment and
  * everything variable passed in argv or on stdin:
  *
- *   agentFsCli.js put <workspaceDir> <messageTs> <fileName>   (file bytes on stdin)
- *   agentFsCli.js prepare-workspace <workspaceDir>
- *   agentFsCli.js prepare-state <agentStateDir/<uid>>
+ *   put <workspaceDir> <messageTs> <fileName>   (file bytes on stdin)
+ *   prepare-workspace <workspaceDir>
+ *   prepare-state <agentStateDir/<uid>>
  */
 
 async function readStdin(limit: number): Promise<Buffer> {
@@ -23,13 +24,11 @@ async function readStdin(limit: number): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-async function main(): Promise<void> {
-  if (typeof process.getuid === "function" && process.getuid() === 0) {
-    throw new Error("refusing to run as root");
-  }
+async function run(args: readonly string[]): Promise<void> {
+  refuseRoot();
   process.umask(0o077);
 
-  const [cmd, a, b, c] = process.argv.slice(2);
+  const [cmd, a, b, c] = args;
   if (cmd === "put" && a && b && c) {
     await putUpload({
       workspaceDir: a,
@@ -46,9 +45,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err: unknown) => {
-  const code = (err as NodeJS.ErrnoException).code;
-  const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`agentFs: ${code ? `${code}: ` : ""}${message}\n`);
-  process.exit(1);
-});
+export async function runAgentFs(args: readonly string[]): Promise<void> {
+  try {
+    await run(args);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`agentFs: ${code ? `${code}: ` : ""}${message}\n`);
+    process.exit(1);
+  }
+}

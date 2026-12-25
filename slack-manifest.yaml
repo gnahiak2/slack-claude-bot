@@ -1,13 +1,15 @@
-# Slack app manifest for socket-mode usage.
+# Slack app manifest: events, buttons and slash commands over HTTPS.
 #
 # Create the app with:
 #   https://api.slack.com/apps -> "Create New App" -> "From an app manifest"
 #
 # Slash commands are part of the manifest schema (features.slash_commands).
-# Socket Mode apps route them over the WebSocket, so no request `url` is needed.
 #
-# Then install the app and copy the xoxb (OAuth & Permissions) and xapp
-# (Basic Information -> App-Level Token with connections:write) tokens.
+# Replace every https://example.com/claude/slack/events below with
+# your own public URL. Slack checks it when you save the event subscription, so
+# the bot has to be running and reachable there first (README: "Slack app
+# setup"). Then install the app and copy the xoxb token (OAuth & Permissions)
+# and the signing secret (Basic Information -> App Credentials).
 #
 # ---------------------------------------------------------------------------
 # Optional: Slack's hosted MCP server, used as each Slack user
@@ -57,16 +59,20 @@ features:
     agent_description: Claude runs on your own Claude account and can search and read your Slack, plus the tools you enable. Slack MCP writes always ask you first.
   slash_commands:
     - command: /claude-login
+      url: https://example.com/claude/slack/events
       description: Connect your own Claude credential
       usage_hint: "[opens a modal]"
       should_escape: false
     - command: /claude-logout
+      url: https://example.com/claude/slack/events
       description: Delete your stored Claude credential and Slack connection
       should_escape: false
     - command: /claude-reset
+      url: https://example.com/claude/slack/events
       description: Clear all of your stored thread sessions
       should_escape: false
     - command: /claude-model
+      url: https://example.com/claude/slack/events
       description: Show or change the Claude model your messages use
       usage_hint: "[alias or model id, or `default`]"
       should_escape: false
@@ -152,6 +158,7 @@ oauth_config:
 
 settings:
   event_subscriptions:
+    request_url: https://example.com/claude/slack/events
     bot_events:
       - app_mention
       - message.im
@@ -169,8 +176,9 @@ settings:
       - reaction_added
   interactivity:
     is_enabled: true
+    request_url: https://example.com/claude/slack/events
   org_deploy_enabled: false
-  socket_mode_enabled: true
+  socket_mode_enabled: false
   token_rotation_enabled: false
   # Lets this app act as an MCP client for Slack's hosted MCP server.
   is_mcp_enabled: true

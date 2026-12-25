@@ -1,7 +1,7 @@
 # Deployed by Coolify from the `production` branch (see .github/workflows/ci.yml).
 # Same hardening as docker-compose.yml, but state and secrets live at a fixed
 # host path so they survive redeploys. Create it once, owned by root:
-#   /srv/slack-claude-bot/secrets/{slack_bot_token,slack_app_token,encryption_keys}
+#   /srv/slack-claude-bot/secrets/{slack_bot_token,slack_signing_secret,encryption_keys}
 #   /srv/slack-claude-bot/secrets/slack_client_secret   (only for Slack's hosted MCP tools)
 #   /srv/slack-claude-bot/{data,workspaces,agent-state}
 # Run only one copy of the bot per Slack app.
@@ -10,9 +10,11 @@
 # value means the documented default, never a looser security policy.
 #
 # Slack's hosted MCP server: set SLACK_CLIENT_ID, SLACK_OAUTH_REDIRECT_URL
-# (https, the exact callback URL) and create the slack_client_secret file, then
-# route the URL's path prefix to this container on OAUTH_PORT (default 3000)
-# in Coolify. Without all three the callback server is not started at all.
+# (https, the exact callback URL) and create the slack_client_secret file.
+# Without all three that feature is off.
+#
+# Slack sends events to https://<host>/claude/slack/events: route the /claude
+# path prefix to this container on OAUTH_PORT (default 3000) in Coolify.
 services:
   bot:
     build: .
@@ -46,6 +48,8 @@ services:
       - SLACK_CLIENT_ID=${SLACK_CLIENT_ID:-}
       - SLACK_OAUTH_REDIRECT_URL=${SLACK_OAUTH_REDIRECT_URL:-}
       - OAUTH_PORT=${OAUTH_PORT:-}
+      # First path segment of the public URL (default claude).
+      - PUBLIC_PATH_PREFIX=${PUBLIC_PATH_PREFIX:-}
       # Paths are deliberately fixed by the volumes below; do not let an
       # environment value move data outside them.
     # Coolify writes its deployment variables to a `.env` file next to this
@@ -60,9 +64,9 @@ services:
     # Do NOT add SOURCE_COMMIT to `environment:` above: a ${SOURCE_COMMIT}
     # reference makes Coolify create an application variable of that name, and
     # Coolify then stops injecting the real commit.
-    # The OAuth callback server listens on OAUTH_PORT inside the container only:
-    # Coolify's proxy (Traefik) routes the public path prefix here. No host port
-    # is published, so the callback is reachable only through the proxy.
+    # The bot listens on OAUTH_PORT inside the container only: Coolify's proxy
+    # (Traefik) routes the public path prefix here. No host port is published, so
+    # the bot is reachable only through the proxy.
     expose:
       - "${OAUTH_PORT:-3000}"
     volumes:

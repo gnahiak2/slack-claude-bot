@@ -1,5 +1,4 @@
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 
 import { ChannelConfigStore } from "./channelConfig.js";
 import { ConnectorStore } from "./connectors.js";
@@ -14,7 +13,7 @@ import { UserStore } from "./store.js";
 import type { RotationReport } from "./store.js";
 
 /**
- * `npm run rotate-keys` / `docker compose run --rm bot node dist/rotateKeys.js`
+ * `bun run rotate-keys` / `docker compose run --rm bot /app/slack-claude-bot rotate-keys`
  *
  * Re-encrypts every sealed store with the active key (the last key line in the
  * keys file): credentials (`users.json`), memory notes (`memory.json`),
@@ -156,19 +155,12 @@ export async function rotateKeys(options: RotateKeysOptions = {}): Promise<numbe
   return failed > 0 || oldKeyRecords.length > 0 ? 1 : 0;
 }
 
-const invokedDirectly =
-  process.argv[1] !== undefined &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
-
-if (invokedDirectly) {
-  rotateKeys()
-    .then((code) => {
-      process.exitCode = code;
-    })
-    .catch((err: unknown) => {
-      logError(
-        `rotate-keys: ${err instanceof Error ? err.message : "unknown error"}`,
-      );
-      process.exitCode = 1;
-    });
+/** The `rotate-keys` command. */
+export async function runRotateKeys(): Promise<void> {
+  try {
+    process.exitCode = await rotateKeys();
+  } catch (err) {
+    logError(`rotate-keys: ${err instanceof Error ? err.message : "unknown error"}`);
+    process.exitCode = 1;
+  }
 }

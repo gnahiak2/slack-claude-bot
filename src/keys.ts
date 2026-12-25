@@ -11,7 +11,7 @@ import { registerSecret } from "./redact.js";
  *     legacy:<64 hex chars>      # optional: the old ENCRYPTION_KEY (v1 records)
  *
  * Rotation is append-only: add a new key line at the end, restart (or run
- * `npm run rotate-keys`), then delete the old line once nothing uses it any
+ * `bun run rotate-keys`), then delete the old line once nothing uses it any
  * more. A `legacy:` line never becomes active; it only unlocks records written
  * by the pre-v2 format.
  */

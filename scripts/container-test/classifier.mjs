@@ -5,14 +5,15 @@
 // records the uid, groups and capabilities it was started with, so this proves
 // the classifier process runs as the message author's uid with no capabilities
 // rather than as the root bot.
+import { load } from "./mod.mjs";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import { setprivFlags } from "./caps.mjs";
 
-const { prepareRuntimeDirs, ensureAgentDirs } = await import("/app/dist/privileges.js");
-const { createAutoClassifier } = await import("/app/dist/participation.js");
+const { prepareRuntimeDirs, ensureAgentDirs } = await load("privileges");
+const { createAutoClassifier } = await load("participation");
 
 const WS = "/app/workspaces";
 const STATE = "/app/agent-state";

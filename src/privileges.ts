@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import { existsSync, promises as fs } from "node:fs";
 import type { Dirent } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 import {
   PRIVATE_DIR_MODE,
@@ -14,6 +13,7 @@ import {
 } from "./agentFsOps.js";
 import { setprivCapabilityArgs } from "./agentCaps.js";
 import { isValidAgentUid } from "./uids.js";
+import { HELPERS, helperArgv } from "./selfExec.js";
 
 /**
  * Privilege separation between the bot and each user's agent.
@@ -57,7 +57,7 @@ export function runningAsRoot(): boolean {
 
 /**
  * True when we can actually drop privileges: the bot is root and the image
- * shipped the setpriv wrapper. Local `npm run dev` on a workstation is
+ * shipped the setpriv wrapper. Local `bun run dev` on a workstation is
  * deliberately not sandboxed — it runs as the developer's own uid.
  */
 export function agentSandboxAvailable(): boolean {
@@ -181,7 +181,6 @@ export class UnsafeUserDirError extends Error {
   }
 }
 
-const HELPER_PATH = fileURLToPath(new URL("./agentFsCli.js", import.meta.url));
 const HELPER_TIMEOUT_MS = 30_000;
 const HELPER_PATH_ENV = "/usr/local/bin:/usr/bin:/bin";
 
@@ -199,7 +198,7 @@ export function agentSetprivArgs(uid: number, canDropBoundingSet?: boolean): str
 }
 
 /**
- * Run `agentFsCli.js <args>` as `uid`: no shell, variable data only in argv or
+ * Run the file helper (./agentFsCli.ts) as `uid`: no shell, variable data only in argv or
  * on stdin, an empty environment apart from PATH (no tokens, no keys), cwd "/".
  * Inside the container this goes through setpriv; outside it (local dev, unit
  * tests) the same operation runs in-process as the developer's own uid.
@@ -214,7 +213,7 @@ export async function runAsAgent(
     return;
   }
 
-  const argv = [...agentSetprivArgs(uid), process.execPath, HELPER_PATH, ...args];
+  const argv = [...agentSetprivArgs(uid), ...helperArgv(HELPERS.agentFs, args)];
   await new Promise<void>((resolve, reject) => {
     const child = spawn("setpriv", argv, {
       cwd: "/",

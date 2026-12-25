@@ -13,6 +13,7 @@
 //             mounted over the bundled CLI)
 //   compose   same launcher observation under the existing compose capability
 //             set; the dropped bounding set must be zero
+import { load } from "./mod.mjs";
 import { spawnSync } from "node:child_process";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -24,10 +25,10 @@ const {
   ensureAgentDirs,
   prepareRuntimeDirs,
   putUploadAsAgent,
-} = await import("/app/dist/privileges.js");
-const { readWorkspaceFile } = await import("/app/dist/fileRead.js");
-const { listUserSkills } = await import("/app/dist/skills.js");
-const { buildAgentEnv } = await import("/app/dist/agent.js");
+} = await load("privileges");
+const { readWorkspaceFile } = await load("fileRead");
+const { listUserSkills } = await load("skills");
+const { buildAgentEnv } = await load("agent");
 
 const WS = "/app/workspaces";
 const STATE = "/app/agent-state";

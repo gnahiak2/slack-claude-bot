@@ -1,22 +1,39 @@
 # syntax=docker/dockerfile:1
 
 # ---------------------------------------------------------------------------
-# Build stage: compile TypeScript.
+# Build stage: compile the bot into one executable (scripts/build.ts).
+#
+# The x64 build targets Bun's "baseline" runtime, which also runs on hosts
+# without AVX2.
 # ---------------------------------------------------------------------------
-FROM node:22-slim AS build
+FROM oven/bun:1.4.5 AS build
 
 WORKDIR /app
 
-COPY package.json package-lock.json ./
-RUN npm ci
+COPY package.json bun.lock bunfig.toml ./
+RUN bun install --frozen-lockfile
 
 COPY tsconfig.json ./
+COPY scripts/build.ts ./scripts/build.ts
 COPY src ./src
-RUN npm run build
+RUN set -eux; \
+    case "$(uname -m)" in \
+        x86_64) target=bun-linux-x64-baseline ;; \
+        aarch64) target=bun-linux-arm64 ;; \
+        *) echo "unsupported architecture" >&2; exit 1 ;; \
+    esac; \
+    bun scripts/build.ts "$target" dist/slack-claude-bot
+
+# The Agent SDK is inside the executable, but the Claude Code CLI it starts is a
+# native binary in its own package. That package is all the image needs from
+# node_modules; claude-as-agent looks for it under the same path.
+RUN set -eux; \
+    mkdir -p /out/node_modules/@anthropic-ai; \
+    cp -rL node_modules/@anthropic-ai/claude-agent-sdk-linux-* /out/node_modules/@anthropic-ai/
 
 # ---------------------------------------------------------------------------
-# Runtime stage: prod deps only, plus a few tools the agent's Bash tool can
-# usefully rely on.
+# Runtime stage: the executable, plus tools the agent's Bash tool can usefully
+# rely on. Node and npm are among those tools; the bot itself does not use them.
 #
 # Two kinds of uid live in this image:
 #
@@ -59,12 +76,6 @@ RUN PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install --no-cache-dir \
 
 WORKDIR /app
 
-# The Agent SDK bundles the Claude Code CLI as a native binary through optional
-# dependencies (@anthropic-ai/claude-agent-sdk-linux-x64 etc.). Do NOT use
-# --omit=optional here, and do not install @anthropic-ai/claude-code instead.
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
-
 # The base image's bundled npm (10.9.x) vendors cross-spawn 7.0.6, which has a
 # fixable CRITICAL advisory (argument injection through batch files on Windows).
 # The bot never uses that copy — npm here is a tool for the agent's shell — so
@@ -73,6 +84,8 @@ RUN npm ci --omit=dev && npm cache clean --force
 RUN npm install -g --no-audit --no-fund npm@11.21.3 \
     && npm cache clean --force
 
+COPY --from=build --chown=root:root /out/node_modules ./node_modules
+
 # Fail the build early if the bundled CLI binary cannot execute on this image
 # (e.g. a missing libc/libstdc++ dependency).
 RUN set -eux; \
@@ -80,7 +93,9 @@ RUN set -eux; \
     test -n "$BIN"; \
     "$BIN" --version
 
-COPY --from=build /app/dist ./dist
+# Root-owned and not writable by agents: the file helpers run this same binary as
+# an agent uid (src/selfExec.ts).
+COPY --from=build --chown=root:root --chmod=0755 /app/dist/slack-claude-bot ./slack-claude-bot
 
 # Bundled skills: a root-owned, agent-readable local plugin directory. The bot
 # loads it explicitly per run; agents cannot modify it (no write bits).
@@ -117,8 +132,23 @@ RUN chmod 0755 /usr/local/bin/claude-as-agent \
 ARG GIT_SHA
 ENV SOURCE_COMMIT=$GIT_SHA
 
-# tini reaps orphaned agent processes and forwards signals to node. It also
+# tini reaps orphaned agent processes and forwards signals to the bot. It also
 # composes cleanly with compose's init: true (docker-init is PID 1, tini is its
-# child, and signals still reach node).
+# child, and signals still reach the bot).
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["node", "dist/index.js"]
+CMD ["/app/slack-claude-bot"]
+
+# ---------------------------------------------------------------------------
+# Test stage (docker build --target test): the runtime image plus the sources,
+# their dependencies and Bun, so scripts/container-test can import single
+# modules under the real capability sets. Never deployed.
+# ---------------------------------------------------------------------------
+FROM runtime AS test
+
+COPY --from=build /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/bunfig.toml ./bunfig.toml
+COPY --from=build /app/src ./src
+
+# The default target is the last stage: the image that is deployed.
+FROM runtime

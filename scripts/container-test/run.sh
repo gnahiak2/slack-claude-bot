@@ -2,7 +2,7 @@
 # Real-container tests for the upload race and the privilege layout.
 #
 #   scripts/container-test/run.sh new          build slack-claude-bot:hotfix-test from the working tree, run race + functional + knowledge + classifier + Slack MCP token isolation + Orchard capability set
-#                                              (with SKIP_BUILD=1 it uses $IMAGE as it is; CI builds once)
+#                                              (with SKIP_BUILD=1 it uses $IMAGE and $TEST_IMAGE as they are; CI builds once)
 #   scripts/container-test/run.sh old <ref>    build the same tag from git ref <ref> and run only the
 #                                              race, which must fail: exit 0 means the race was not
 #                                              reproduced.
@@ -13,6 +13,8 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 IMAGE="${IMAGE:-slack-claude-bot:hotfix-test}"
+# The `test` target of the Dockerfile: the same image plus sources and Bun.
+TEST_IMAGE="${TEST_IMAGE:-$IMAGE-modules}"
 SECONDS_RACE="${RACE_SECONDS:-45}"
 CLAUDE_BIN=/app/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
 TMP_DIRS=""
@@ -78,7 +80,7 @@ tini_signal() { # tag, extra docker-run args...
     docker stop -t 5 "$cid" >/dev/null 2>&1 || true
     code="$(docker wait "$cid" 2>/dev/null || true)"
     if [ -f "$out/term" ] && [ "$code" = "0" ]; then
-        pass "tini $tag: SIGTERM reached node and it exited 0"
+        pass "tini $tag: SIGTERM reached the program and it exited 0"
     else
         fail "tini $tag: signal did not reach node (exit ${code:-unknown}, term file $([ -f "$out/term" ] && echo yes || echo no))"
     fi
@@ -107,41 +109,48 @@ new)
         echo "== using the existing $IMAGE (SKIP_BUILD=1) =="
     else
         docker build -q -t "$IMAGE" "$ROOT" >/dev/null
+        docker build -q --target test -t "$TEST_IMAGE" "$ROOT" >/dev/null
     fi
+    echo "== the deployed image: compose capability set =="
+    run scb-hotfix-func --entrypoint node "$IMAGE" /test/smoke.mjs
+    cleanup
+    echo "== the deployed image: Orchard capability set =="
+    run_orchard scb-hotfix-orchard --entrypoint node "$IMAGE" /test/smoke.mjs
+    cleanup
     echo "== race (new code, ${SECONDS_RACE}s) =="
-    run scb-hotfix-race -e EXPECT_READONLY=1 --entrypoint node "$IMAGE" /test/test.mjs race "$SECONDS_RACE"
+    run scb-hotfix-race -e EXPECT_READONLY=1 --entrypoint bun "$TEST_IMAGE" /test/test.mjs race "$SECONDS_RACE"
     cleanup
     echo "== functional =="
-    run scb-hotfix-func -e EXPECT_READONLY=1 --entrypoint node "$IMAGE" /test/test.mjs functional
+    run scb-hotfix-func -e EXPECT_READONLY=1 --entrypoint bun "$TEST_IMAGE" /test/test.mjs functional
     cleanup
     echo "== knowledge race and layout =="
-    run scb-hotfix-knowledge -e EXPECT_READONLY=1 --entrypoint node "$IMAGE" /test/knowledge.mjs
+    run scb-hotfix-knowledge -e EXPECT_READONLY=1 --entrypoint bun "$TEST_IMAGE" /test/knowledge.mjs
     cleanup
     echo "== classifier sandbox =="
     # The stub replaces the bundled CLI only inside this container, so the real
     # wrapper and Agent SDK path are exercised without calling Anthropic.
     run scb-hotfix-classifier \
         -v "$HERE/stub-claude:$CLAUDE_BIN:ro" \
-        --entrypoint node "$IMAGE" /test/classifier.mjs
+        --entrypoint bun "$TEST_IMAGE" /test/classifier.mjs
     cleanup
     echo "== Slack MCP proxy: the user's token never reaches the agent =="
-    run scb-hotfix-mcp --entrypoint node "$IMAGE" /test/mcp-proxy.mjs
+    run scb-hotfix-mcp --entrypoint bun "$TEST_IMAGE" /test/mcp-proxy.mjs
     cleanup
 
     echo "== Orchard capability set: sandbox and helpers =="
-    run_orchard scb-hotfix-orchard --entrypoint node "$IMAGE" /test/orchard.mjs sandbox
+    run_orchard scb-hotfix-orchard --entrypoint bun "$TEST_IMAGE" /test/orchard.mjs sandbox
     cleanup
 
     echo "== Orchard capability set: launcher =="
     run_orchard scb-hotfix-orchard-launcher \
         -v "$HERE/stub-claude-orchard:$CLAUDE_BIN:ro" \
-        --entrypoint node "$IMAGE" /test/orchard.mjs launcher
+        --entrypoint bun "$TEST_IMAGE" /test/orchard.mjs launcher
     cleanup
 
     echo "== compose capability set: bounding set still dropped =="
     run scb-hotfix-orchard-compose \
         -v "$HERE/stub-claude-orchard:$CLAUDE_BIN:ro" \
-        --entrypoint node "$IMAGE" /test/orchard.mjs compose
+        --entrypoint bun "$TEST_IMAGE" /test/orchard.mjs compose
     cleanup
 
     echo "== image deploy configuration =="

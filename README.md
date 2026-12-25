@@ -146,7 +146,8 @@ client. This table is deliberately explicit about what is missing:
 ## How it works
 
 ```
-Slack (Socket Mode)  ->  src/index.ts       triggers, commands, modals, App Home wiring
+Slack (signed HTTPS) ->  src/httpServer.ts  the public port: events, OAuth callback, health
+                         src/index.ts       triggers, commands, modals, App Home wiring
                          src/commandRuntime.ts  bang commands, settings, Home publishing
                          src/runService.ts  shared run path (interactive + scheduled)
                          src/scheduledRunner.ts  runs claimed jobs through runService
@@ -196,8 +197,8 @@ as Block Kit and streamed text. Swapping the backend only requires a new adapter
 - A Slack workspace where you can install apps.
 - A Claude credential per user: a token from `claude setup-token`
   (`sk-ant-oat…`) or a Claude Console API key (`sk-ant-api…`).
-- Node.js 20 or newer, only for local development (`engines` in
-  `package.json`; the image uses Node 22).
+- A public HTTPS address that reaches the bot's port. Slack sends events there.
+- [Bun](https://bun.sh) 1.4.5 or newer, only for local development.
 
 ### 1. Clone the repository
 
@@ -210,11 +211,14 @@ cd slack-claude-bot
 
 1. Go to <https://api.slack.com/apps> -> **Create New App** -> **From an app
    manifest**, pick the workspace and paste
-   [`slack-manifest.yaml`](./slack-manifest.yaml).
+   [`slack-manifest.yaml`](./slack-manifest.yaml), with every
+   `https://example.com/claude/slack/events` replaced by your own address.
 2. Install the app to the workspace (**Install App**).
-3. Create an **App-Level Token** with the `connections:write` scope
-   (**Basic Information** -> **App-Level Tokens**). This is the `xapp-…` token.
+3. Copy the **Signing Secret** from **Basic Information** -> **App Credentials**.
 4. Copy the bot token (`xoxb-…`) from **OAuth & Permissions**.
+5. Once the bot is running (step 4 below), open **Event Subscriptions** and check
+   that the Request URL says **Verified**; press **Retry** if it does not. Slack
+   sends no events until it is.
 
 The manifest declares four slash commands (`/claude-login`, `/claude-logout`,
 `/claude-reset`, `/claude-model`), the Home tab, and these bot scopes:
@@ -255,8 +259,8 @@ It subscribes to `app_mention`, `message.im`, `app_home_opened`,
 `app_context_changed`, `message.channels`, `message.groups` and
 `reaction_added`. Channel/group
 messages are used for `!` commands, muted threads, opted-in thread replies and
-auto-participation; everything else is dropped before any work is done. Socket
-Mode needs no request URL. If you change a scope, event subscription or slash
+auto-participation; everything else is dropped before any work is done. If you
+change a scope, event subscription or slash
 command, reinstall and re-authorise the app (**OAuth & Permissions** ->
 **Reinstall to Workspace**), otherwise Slack keeps issuing tokens without the
 new permissions and the new events never arrive. Existing installs must add
@@ -266,7 +270,7 @@ new permissions and the new events never arrive. Existing installs must add
 
 ```sh
 cp .env.example .env          # non-secret settings only
-./scripts/init-secrets.sh     # prompts for the Slack tokens, generates a master key
+./scripts/init-secrets.sh     # prompts for the Slack secrets, generates a master key
 ```
 
 `init-secrets.sh` creates `./secrets` (mode `700`) and three files (mode `600`):
@@ -274,16 +278,16 @@ cp .env.example .env          # non-secret settings only
 | File | Contents |
 | --- | --- |
 | `secrets/slack_bot_token` | `xoxb-…` bot user OAuth token |
-| `secrets/slack_app_token` | `xapp-…` app-level token (`connections:write`) |
+| `secrets/slack_signing_secret` | the app's signing secret (32 hex characters) |
 | `secrets/encryption_keys` | `<keyId>:<64 hex chars>` master keys, one per line |
 
 Existing files are kept; `--force` replaces them and generates a new master key,
 which makes every stored credential unreadable (each user then has to run
 `/claude-login` again). `./secrets` is ignored by git and by the Docker build.
 
-The bot refuses to start if `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` or
+The bot refuses to start if `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET` or
 `ENCRYPTION_KEY` is set as an environment variable: an env var is visible in
-`docker inspect` and `/proc/<pid>/environ`. For local `npm run dev` only,
+`docker inspect` and `/proc/<pid>/environ`. For local `bun run dev` only,
 `ALLOW_INSECURE_ENV_SECRETS=1` re-enables them and logs a warning.
 
 ### 4. Run
@@ -474,7 +478,7 @@ owner and task, and then answer in that message's thread through the normal
 run path (Stop button, usage accounting, concurrency and live UI). Scheduled
 runs cannot create schedules, post to other channels or wait for approvals.
 Three consecutive failures pause the task and DM the owner. `SCHEDULES_ENABLED`
-(default true) turns the scheduler off; it starts after Bolt connects and stops
+(default true) turns the scheduler off; it starts once the bot is listening and stops
 (aborting running jobs, with a bounded wait) on shutdown.
 
 Everything Slack returns is wrapped as untrusted data (with a warning not to
@@ -527,7 +531,7 @@ cases.
 
 **`send_file`.** The path must be inside the requester's workspace, both
 textually and after resolving symlinks. The bot never reads or chowns the file
-as root: it spawns a short Node reader through `setpriv` with the same flags as
+as root: it starts its own executable as a small reader through `setpriv` with the same flags as
 `docker/claude-as-agent` (the requester's uid, no groups, no capabilities,
 `no-new-privs`, minimal environment with no secrets), the path as an argv
 element and no shell, so the kernel enforces access. Non-regular files, symlinks
@@ -694,7 +698,7 @@ bot starts exactly as before, logs one line and listens on nothing.
 4. **Routing.** `docker-compose.yml` publishes the port on `127.0.0.1` only, so
    put your own proxy in front of it locally. `docker-compose.coolify.yml`
    publishes no host port and only `expose`s `OAUTH_PORT`; route the public
-   prefix to it in Coolify (Traefik). The callback server answers the path from
+   prefix to it in Coolify (Traefik). The bot answers the path from
    `SLACK_OAUTH_REDIRECT_URL` **and** the same path without its first segment,
    plus `/healthz` in both forms, so a proxy that strips the prefix works too.
    Everything else is a 404. The health route answers `{"ok":true}` and, when
@@ -750,9 +754,10 @@ channel, or a DM when Slack refuses one there.
 - Consent denial (`error=access_denied`), a failed exchange and a storage failure
   each show a small static page and change nothing. A partial grant is stored and
   reported: `!slack` and the Home tab list the missing scopes.
-- The callback server has size (2 KB URL) and time limits (5 s for headers and
-  the request, 15 s for the whole exchange, 64 simultaneous connections), a cap
-  of four exchanges in flight, security headers (`default-src 'none'` CSP,
+- The callback has a size limit (2 KB URL) and a time limit (15 s for the whole
+  exchange). It shares the bot's HTTP port, which drops a connection idle for
+  15 s and holds at most 256; an event body may be 1 MB and must arrive within
+  5 s. There is also a cap of four exchanges in flight, security headers (`default-src 'none'` CSP,
   `nosniff`, `no-referrer`, `DENY`, `no-store`), **no cookies and no HSTS** (the
   host may be shared), and never logs a query string, a code or a token. Every
   page is a fixed string: nothing from the request is reflected.
@@ -762,15 +767,14 @@ channel, or a DM when Slack refuses one there.
   Wrong paths, missing states and guessed states are answered and dropped
   without spending anything. It is deliberately *not* keyed by the socket
   address (behind a proxy that is always the proxy's) and never by
-  `X-Forwarded-For` (client-supplied). The port is also bound before Bolt
-  connects, so no agent run can start while the callback server is missing; a
-  port that cannot be bound turns the feature off (with one log line) instead of
-  crashing the bot.
+  `X-Forwarded-For` (client-supplied). Events arrive on the same port, so no
+  agent run can start while the callback is missing; a port that cannot be bound
+  stops the bot with an error.
 
 Tokens are sealed with the existing per-user v2 envelope under their own purpose
 (`slack-user-token:<slackUserId>`), so a sealed Slack token cannot be opened as
 a Claude credential or moved to another user, and rotation covers them
-(`npm run rotate-keys`, store `slack-tokens.json`). If Slack returns a refresh
+(`bun run rotate-keys`, store `slack-tokens.json`). If Slack returns a refresh
 token, it is used when the access token is near expiry under a per-user lock
 (one refresh at a time, and the rotated refresh token is persisted); a refresh
 that returns another user's token or a revoked grant deletes the record. Every
@@ -798,7 +802,7 @@ token is already gone is a success, not a failure. So:
   6 h) for up to 30 days; an expired access token with a refresh token is
   refreshed first so there is a live token to revoke, and a refresh Slack
   rejects means the grant is already gone. The record is rotated by
-  `npm run rotate-keys` like every other sealed store.
+  `bun run rotate-keys` like every other sealed store.
 - **Deleted, token unreadable** — there was nothing revocable.
 
 In every non-confirmed case the bot says so, in `!slack`, `/claude-logout` and
@@ -1079,7 +1083,7 @@ them. `.env` is loaded by Compose and holds non-secret values only.
 | `STREAM_NATIVE` | `true` | Try Slack's native text streaming, then fall back to `chat.update`. |
 | `STATS_FOOTER` | `compact` | Default footer for users who never picked one: `compact`, `full` or `off`. |
 | `SHOW_COST` | `api` | Who sees a cost: `api` (API-key users only), `always` or `never`. |
-| `SCHEDULES_ENABLED` | `true` | Run the scheduled-task scheduler (started after Bolt connects, stopped on shutdown). Set `false` to disable it and refuse `create_schedule`. |
+| `SCHEDULES_ENABLED` | `true` | Run the scheduled-task scheduler (started once the bot is listening, stopped on shutdown). Set `false` to disable it and refuse `create_schedule`. |
 | `SCHEDULED_RUN_TIMEOUT_MINUTES` | `30` | Hard wall-clock limit for one scheduled run. A stuck run is aborted and its slot freed. |
 | `INTERACTIVE_RUN_TIMEOUT_MINUTES` | `60` | Wall-clock limit for an interactive run, excluding time spent waiting for approvals/clarifying questions. |
 | `AUTO_CLASSIFIER_MODEL` | `claude-haiku-5-5` | Model for the cheap Agent SDK classifier run (no tools) used by `auto` participation. |
@@ -1092,12 +1096,13 @@ them. `.env` is loaded by Compose and holds non-secret values only.
 | `SLACK_API_URL` | unset (Slack) | Override the Slack Web API base URL, for tests or an egress proxy. Leave unset in normal deployments. |
 | `SLACK_CLIENT_ID` | unset | Optional: the Slack app's client id for the per-user Slack account (hosted MCP) feature. Unset turns the feature off. |
 | `SLACK_OAUTH_REDIRECT_URL` | unset | Optional: the exact https callback URL, e.g. `https://example.com/claude/slack/oauth/callback`; it must be in the app manifest's `oauth_config.redirect_urls`. |
-| `OAUTH_PORT` | `3000` | Optional: the port the OAuth callback server listens on. Only used when the feature is configured. |
+| `OAUTH_PORT` | `3000` | The HTTP port for Slack events, `/healthz` and the OAuth callback. The name is historical. |
+| `PUBLIC_PATH_PREFIX` | `claude` | First path segment of the public URL. Every route is answered with and without it, so a proxy may strip it or not. |
 | `SLACK_CLIENT_SECRET_FILE` | `/run/secrets/slack_client_secret` | Optional: the app's client secret file (mode 600). A missing file leaves the feature off and startup unaffected. |
 | `SLACK_BOT_TOKEN_FILE` | `/run/secrets/slack_bot_token` | Path to the bot token file. |
-| `SLACK_APP_TOKEN_FILE` | `/run/secrets/slack_app_token` | Path to the app-level token file. |
+| `SLACK_SIGNING_SECRET_FILE` | `/run/secrets/slack_signing_secret` | Path to the signing secret file. |
 | `ENCRYPTION_KEYS_FILE` | `/run/secrets/encryption_keys` | Path to the master-keys file. `ENCRYPTION_KEY_FILE` is accepted as an older spelling. |
-| `ALLOW_INSECURE_ENV_SECRETS` | unset | Local development only: read `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` and `ENCRYPTION_KEY` from the environment. Never use it in a deployment. |
+| `ALLOW_INSECURE_ENV_SECRETS` | unset | Local development only: read `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET` and `ENCRYPTION_KEY` from the environment. Never use it in a deployment. |
 
 Nothing else is configurable at runtime: the tool set, the 8-phase cap and the
 chunk size are constants in code.
@@ -1136,7 +1141,26 @@ Files this bot adds or extends:
 | `data/sessions.json` | Thread sessions, plus a `threads` map of threads the bot has taken part in (and whether a session was dropped there because Slack search was used). The extra section is optional, so an older build reads the file unchanged |
 
 Both Slack stores are encrypted, checked for mode 0600 and covered by
-`npm run rotate-keys`.
+`bun run rotate-keys`.
+
+### Moving from Socket Mode to HTTP
+
+Earlier releases received events over Socket Mode. Slack uses one or the other,
+and it verifies a Request URL against the running bot, so the order matters:
+
+1. Put the app's **Signing Secret** (**Basic Information** -> **App
+   Credentials**) in `slack_signing_secret`, mode `600`, next to the other secret
+   files. The new release does not start without it. Keep `slack_app_token` until
+   you no longer want to roll back; the new release ignores it.
+2. Deploy. From here until step 3 the bot receives nothing.
+3. In the app's settings, turn **Socket Mode** off, then set the Request URL to
+   `https://<host>/claude/slack/events` in **Event Subscriptions**,
+   **Interactivity & Shortcuts** and each **slash command**. Pasting the updated
+   manifest (**App Manifest**) does all of it at once. No reinstall is needed,
+   because no scope changes.
+
+To go back, deploy the previous release and turn Socket Mode on again. Stored
+data is the same in both.
 
 ### Rolling back (code or manifest)
 
@@ -1484,9 +1508,9 @@ Rotation is append-only:
    (`data/slack-pending-revocations.json`):
 
    ```sh
-   npm run build && npm run rotate-keys
+   bun run rotate-keys
    # or, against the compose setup:
-   docker compose run --rm bot node dist/rotateKeys.js
+   docker compose run --rm bot /app/slack-claude-bot rotate-keys
    ```
 
    The script prints counts only (`total`, `re-encrypted`, `already active`,
@@ -1585,7 +1609,7 @@ The bot and every user's agent are different uids inside the container:
 
 | | uid | can read |
 | --- | --- | --- |
-| bot (`node dist/index.js`) | 0 (root inside the container) | `data/`, its own memory, `workspaces/` (traverse only) |
+| bot (`/app/slack-claude-bot`) | 0 (root inside the container) | `data/`, its own memory, `workspaces/` (traverse only) |
 | each user's Claude CLI and Bash tool | that user's uid, 20000-59999 | only `workspaces/<their id>/`, `agent-state/<their uid>/`, `/tmp`, and (during a run) its own root-owned read-only `agent-state/knowledge/<uid>/<runId>/` |
 
 Neither side can read the other's private files. An agent cannot open `data/`
@@ -1699,9 +1723,8 @@ transcripts) and can be deleted.
 
 ## Known limitations
 
-- **One Slack workspace per deployment.** The bot holds a single bot/app token
-  pair and runs in Socket Mode, so it needs no public URL but cannot serve
-  several workspaces from one instance.
+- **One Slack workspace per deployment.** The bot holds a single bot token and
+  signing secret, so it cannot serve several workspaces from one instance.
 - **Every user needs their own Claude credential.** There is no shared fallback.
   Subscription tokens are personal; for a shared bot use
   `ALLOWED_CREDENTIAL_TYPES=api`.
@@ -1791,7 +1814,7 @@ transcripts) and can be deleted.
   [How credentials are protected](#how-credentials-are-protected): the Slack
   tokens and master key are readable by anyone who can read `./secrets`, and by
   root on the host.
-- **Key rotation is manual.** `npm run rotate-keys` covers every sealed store
+- **Key rotation is manual.** `bun run rotate-keys` covers every sealed store
   (credentials, memory, schedules, channel instructions, connector URLs/headers),
   reports counts per store, and exits non-zero if a record still uses an old key
   or cannot be decrypted. Losing `secrets/encryption_keys`, or re-running
@@ -1829,28 +1852,37 @@ transcripts) and can be deleted.
 ## Development
 
 ```sh
-npm install
+bun install
 cp .env.example .env
 ./scripts/init-secrets.sh     # or point SLACK_*_FILE / ENCRYPTION_KEYS_FILE somewhere
 
-npm run dev                   # tsx watch
-npm run typecheck             # tsc --noEmit
-npm test                      # node:test via tsx
-npm run build && npm start    # dist/index.js
+bun run dev                   # restarts on change
+bun run typecheck             # tsc
+bun run test                  # node:test files, run by Bun
+bun run build && bun run start  # dist/slack-claude-bot
+bun run test:compiled         # the end-to-end tests against that executable
 ```
+
+`scripts/build.ts` compiles the bot to bytecode and packs it with the Bun runtime
+into one executable. It takes the subcommand `rotate-keys`; the `__…` ones are
+internal helpers that the bot starts as a user's own uid (`src/selfExec.ts`).
+
+Slack has to reach your machine to deliver events, so point a tunnel (for example
+`cloudflared tunnel --url http://localhost:3000`) at the port and use its address
+as the Request URL of a development app.
 
 For local development the secret files are not at `/run/secrets`, so either
 export their paths:
 
 ```sh
 export SLACK_BOT_TOKEN_FILE="$PWD/secrets/slack_bot_token"
-export SLACK_APP_TOKEN_FILE="$PWD/secrets/slack_app_token"
+export SLACK_SIGNING_SECRET_FILE="$PWD/secrets/slack_signing_secret"
 export ENCRYPTION_KEYS_FILE="$PWD/secrets/encryption_keys"
-npm run dev
+bun run dev
 ```
 
 or, for a quick throwaway setup, set `ALLOW_INSECURE_ENV_SECRETS=1` plus
-`SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` and `ENCRYPTION_KEY`; the bot logs a warning
+`SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET` and `ENCRYPTION_KEY`; the bot logs a warning
 for every secret it reads that way. That mode must never be used for a
 deployment.
 
@@ -1912,7 +1944,9 @@ loads real b6f3a80 store files from `test/fixtures/b6f3a80/`.
 | `src/events.ts` | Provider-neutral `AgentEvent` types |
 | `src/activity.ts`, `src/live.ts` | Phases, nested subagent lines and labels; posting, editing, streaming and Stop |
 | `src/slackTools.ts`, `src/slackAccess.ts`, `src/slackApi.ts` | In-process Slack MCP server; the one access-rule function; paged Slack lookups |
-| `src/slackOAuth.ts`, `src/slackPaths.ts`, `src/slackUserTokens.ts` | Slack account OAuth (state, exchange, identity checks, callback server); callback/health paths; sealed per-user Slack tokens with refresh locking |
+| `src/main.ts`, `src/selfExec.ts`, `src/readerCli.ts`, `src/agentFsCli.ts` | Entry point and subcommands; starting the bot's own executable as a helper; the helpers |
+| `src/httpServer.ts`, `src/slackPaths.ts`, `src/httpRespond.ts` | The public HTTP port and its limits; its paths; static responses |
+| `src/slackOAuth.ts`, `src/slackUserTokens.ts` | Slack account OAuth (state, exchange, identity checks, callback route); sealed per-user Slack tokens with refresh locking |
 | `src/slackMcpProxy.ts`, `src/slackMcpPolicy.ts`, `src/slackConnect.ts`, `src/slackPrompts.ts` | In-process proxy to Slack's hosted MCP server; the tool allowlist and public-only read rules; `!slack`/Home cards; agent-view suggested prompts |
 | `src/approvals.ts` | Reusable Approve/Cancel registry and card (5 min, single use) |
 | `src/fileRead.ts`, `src/slackText.ts`, `src/threadWindow.ts` | `setpriv` workspace file read; untrusted labels and mention neutralising; long-thread tail fetch |
@@ -1928,8 +1962,8 @@ loads real b6f3a80 store files from `test/fixtures/b6f3a80/`.
 | `docker/claude-as-agent` | `setpriv` launcher that becomes `AGENT_UID` before running Claude |
 | `plugins/slack-skills/` | Root-owned bundled local skill plugin copied into the image |
 | `slack-manifest.yaml` | Slack app manifest used in step 2 |
-| `Dockerfile` | Node 22 image with pinned Python document libraries and bundled skills |
-| `test/` | Unit/integration tests (`node:test`, run with `tsx`) |
+| `Dockerfile` | Compiles the bot with Bun; Node 22 runtime image (Node is for the agents' shell) with pinned Python document libraries and bundled skills |
+| `test/` | Unit/integration tests (`node:test`, run with `bun test`) |
 
 ## Automatic deployment
 
@@ -1937,8 +1971,8 @@ loads real b6f3a80 store files from `test/fixtures/b6f3a80/`.
 
 | Job | What it does |
 | --- | --- |
-| `test` | `npm ci`, the typecheck, the full test suite and the TypeScript build |
-| `container` | Builds the image once and runs the container suites against it: the upload race, the privilege layout and its migration, the channel-knowledge snapshots, the classifier sandbox, the Slack MCP token isolation, the Orchard capability set and tini's signal/orphan handling. Then an upgrade and rollback against the release that is live before this push: the baseline image seeds throw-away volumes, this build reads and extends that data, and the baseline image reads what this build left behind. Both commit SHAs are printed. The baseline is the commit the public health route reports as live when that is a full SHA that git can place in `origin/production`'s history, and `origin/production` itself otherwise (with the reason logged). A startup only counts as passing when the bot reaches Slack and is refused there: the fatal `invalid_auth` line and exit code 1 are both required, so an early exit, a hang or a network failure fails the job |
+| `test` | Install, the typecheck, the full test suite, the executable, and the end-to-end tests against it |
+| `container` | Builds the image once, plus a `test` target that adds the sources, and runs the container suites: the deployed executable answering signed events, the upload race, the privilege layout and its migration, the channel-knowledge snapshots, the classifier sandbox, the Slack MCP token isolation, the Orchard capability set and tini's signal/orphan handling. Then an upgrade and rollback against the release that is live before this push: the baseline image seeds throw-away volumes, this build reads and extends that data, and the baseline image reads what this build left behind. Both commit SHAs are printed. The baseline is the commit the public health route reports as live when that is a full SHA that git can place in `origin/production`'s history, and `origin/production` itself otherwise (with the reason logged). A startup only counts as passing when the bot reaches Slack and is refused there: the fatal `invalid_auth` line and exit code 1 are both required, so an early exit, a hang or a network failure fails the job |
 | `promote` | Only on a push to `main`, and only after `test` and `container` pass: fast-forwards the `production` branch |
 | `verify-deploy` | Only on a push to `main`, after `promote`: waits until the deployed commit answers from the public health route |
 
@@ -1965,7 +1999,7 @@ Orchard builds the repository's `Dockerfile` directly; `docker-compose.yml` and
   when it is a full 40-character SHA. A runtime `SOURCE_COMMIT` still wins.
 - **Volumes (four).** `/app/data`, `/app/workspaces`, `/app/agent-state` and
   `/run/secrets`.
-- **Secrets.** Put `slack_bot_token`, `slack_app_token` and `encryption_keys`
+- **Secrets.** Put `slack_bot_token`, `slack_signing_secret` and `encryption_keys`
   (and optionally `slack_client_secret`) in `/run/secrets` as root-owned `0600`
   files inside a root-owned `0700` directory.
 - **Environment.** Set `SLACK_CLIENT_ID` and `SLACK_OAUTH_REDIRECT_URL` for
@@ -2033,7 +2067,7 @@ Two more workflows run without any secret:
 
 Nothing scheduled promotes, deploys or changes `production`.
 
-`.github/dependabot.yml` opens weekly updates for npm, GitHub Actions and
+`.github/dependabot.yml` opens weekly updates for Bun packages, GitHub Actions and
 Docker, with minor and patch updates grouped into one pull request per
 ecosystem. Nothing merges automatically. The Node major version is not bumped:
 `node:22-slim` in the `Dockerfile` and `@types/node` ignore major updates.
@@ -2044,13 +2078,11 @@ To set it up on another server, create a Coolify application from your fork
 host directories listed at the top of that file. Each deploy restarts the bot
 and interrupts requests in progress.
 
-For the optional Slack-account feature, also add the three settings above plus
-`secrets/slack_client_secret` to the host secrets directory and route the public
-prefix to the container's `OAUTH_PORT` in Coolify; the compose file `expose`s
-that port and publishes nothing, so the callback is reachable only through the
-proxy. Other services may share that hostname: the bot sets no cookies and no
-HSTS, so it cannot affect them. That feature also serves the health route, so
-without it `verify-deploy` has nothing to poll and fails the run.
+Route the public prefix to the container's `OAUTH_PORT` in Coolify; the compose
+file `expose`s that port and publishes nothing, so the bot is reachable only
+through the proxy. For the optional Slack-account feature, also add the three
+settings above plus `secrets/slack_client_secret` to the host secrets directory. Other services may share that hostname: the bot sets no cookies and no
+HSTS, so it cannot affect them.
 
 ## License
 

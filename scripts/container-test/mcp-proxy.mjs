@@ -1,11 +1,12 @@
 // Container test: the per-user Slack token never reaches the agent.
 //
-// Builds the real Slack MCP proxy (dist/slackMcpProxy.js) for a fake Slack
+// Builds the real Slack MCP proxy (src/slackMcpProxy.ts) for a fake Slack
 // token, proves the token is only ever an Authorization header inside the bot
 // process, and then runs a probe as the agent's own uid that looks for the token
 // in its environment, arguments and files.
 //
 // The token is a fixed, obviously fake string; it is not a Slack token shape.
+import { load } from "./mod.mjs";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
@@ -14,8 +15,8 @@ import path from "node:path";
 
 import { setprivFlags } from "./caps.mjs";
 
-const { prepareRuntimeDirs, ensureAgentDirs } = await import("/app/dist/privileges.js");
-const { createSlackMcpProxy } = await import("/app/dist/slackMcpProxy.js");
+const { prepareRuntimeDirs, ensureAgentDirs } = await load("privileges");
+const { createSlackMcpProxy } = await load("slackMcpProxy");
 
 // The MCP SDK is an application dependency of the bot; load it from there.
 const sdkServer = await import(

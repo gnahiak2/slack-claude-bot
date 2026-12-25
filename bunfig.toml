@@ -1,0 +1,3 @@
+# Nothing in this project reads .env itself: compose passes it to the container,
+# and secrets come from files. Bun must not load it behind our back.
+env = false
