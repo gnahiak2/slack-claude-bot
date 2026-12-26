@@ -7,8 +7,9 @@
 # ref Coolify deploys), not `origin/main`: on a push to main the two are the
 # same commit, and upgrading from yourself proves nothing.
 #
-# 1. seeds data/, workspaces/ and agent-state/ with the origin/production image
-#    (already after the 094d728 migration);
+# 1. seeds data/, workspaces/ and agent-state/ with the origin/production code
+#    (already after the 094d728 migration); releases with a Dockerfile `test`
+#    stage seed from that image, older releases from dist/ in the runtime image;
 # 2. checks that the new image loads those stores, decrypts credentials and
 #    keeps per-user owners, then starts it with the docker-compose.coolify.yml
 #    options. Startup only counts as passing when it reached Slack and was
@@ -26,6 +27,9 @@ NEW_IMAGE="${NEW_IMAGE:-slack-claude-bot:release-test}"
 # The `test` target of the Dockerfile: the new image plus sources and Bun.
 NEW_TEST_IMAGE="${NEW_TEST_IMAGE:-$NEW_IMAGE-modules}"
 OLD_IMAGE="${OLD_IMAGE:-slack-claude-bot:production-baseline-test}"
+# The baseline's own `test` target, when its Dockerfile has one: its runtime
+# image holds only the compiled executable, so module imports need the sources.
+OLD_TEST_IMAGE="${OLD_TEST_IMAGE:-$OLD_IMAGE-modules}"
 OLD_REF="${OLD_REF:-origin/production}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/scb-upgrade.XXXXXX")"
 OLD_SRC="$(mktemp -d "${TMPDIR:-/tmp}/scb-upgrade-src.XXXXXX")"
@@ -72,11 +76,26 @@ echo "== building $OLD_IMAGE from $OLD_REF ($OLD_SHA) =="
 git -C "$ROOT" archive "$OLD_REF" | tar -x -C "$OLD_SRC"
 docker build -q -t "$OLD_IMAGE" "$OLD_SRC" >/dev/null
 
+# A baseline from the Bun port on has a `test` stage (runtime + sources + Bun)
+# and no dist/*.js in its runtime image, so the seed and rollback check import
+# modules from that test image with Bun. Older Node baselines have no test
+# stage; their runtime image still has dist/, so keep the node path.
+OLD_MODULES_IMAGE="$OLD_IMAGE"
+OLD_MODULES_ENTRYPOINT="node"
+if [ -f "$OLD_SRC/Dockerfile" ] \
+    && grep -qiE '^[[:space:]]*FROM[[:space:]].*[[:space:]]AS[[:space:]]+test([[:space:]]|$)' "$OLD_SRC/Dockerfile"; then
+    echo "== building $OLD_TEST_IMAGE (test target) from $OLD_REF ($OLD_SHA) =="
+    # Always rebuilt from $OLD_SRC, never reused from an earlier run's tag.
+    docker build -q --target test -t "$OLD_TEST_IMAGE" "$OLD_SRC" >/dev/null
+    OLD_MODULES_IMAGE="$OLD_TEST_IMAGE"
+    OLD_MODULES_ENTRYPOINT="bun"
+fi
+
 mkdir -p "$TMP/data" "$TMP/workspaces" "$TMP/agent-state" "$TMP/secrets"
 KEY1="$(openssl rand -hex 32 2>/dev/null || node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')"
 printf 'xoxb-fake-upgrade-token\n' > "$TMP/secrets/slack_bot_token"
 openssl rand -hex 16 > "$TMP/secrets/slack_signing_secret"
-# Only the baseline (Socket Mode) reads this one.
+# Only a Socket Mode baseline (older than the HTTP port) reads this one.
 printf 'xapp-fake-upgrade-token\n' > "$TMP/secrets/slack_app_token"
 printf 'k1:%s\n' "$KEY1" > "$TMP/secrets/encryption_keys"
 chmod 600 "$TMP/secrets/"*
@@ -127,9 +146,9 @@ STARTUP_TIMEOUT="${STARTUP_TIMEOUT:-25}"
 startup() { # name, image, logfile, [old]
     echo "== $1 startup ($2) =="
     # New image: every optional setting from docker-compose.coolify.yml, empty.
-    # Old image: the release in production may predate the optional settings in
-    # this compose file, and its code treats an empty DATA_DIR as "", so pass
-    # only the option that release shipped with.
+    # Old image: an older baseline may predate the optional settings in this
+    # compose file (and treat an empty DATA_DIR as ""), so pass only the option
+    # that baseline shipped with.
     envargs="-e CLAUDE_MODEL= -e ALLOWED_MODELS= -e ALLOWED_SLACK_USER_IDS= \
         -e ADMIN_SLACK_USER_IDS= -e ALLOWED_CREDENTIAL_TYPES= \
         -e MAX_CONCURRENT_RUNS= -e MAX_CONCURRENT_RUNS_PER_USER= \
@@ -188,8 +207,8 @@ require_slack_rejected() {
     echo "PASS  $name: reached Slack and was refused there (exit $STARTUP_CODE)"
 }
 
-echo "== seeding with $OLD_IMAGE ($OLD_REF at $OLD_SHA) =="
-run_container scb-upgrade-seed --entrypoint node "$OLD_IMAGE" /test/upgrade-seed.mjs
+echo "== seeding with $OLD_MODULES_IMAGE ($OLD_REF at $OLD_SHA) =="
+run_container scb-upgrade-seed --entrypoint "$OLD_MODULES_ENTRYPOINT" "$OLD_MODULES_IMAGE" /test/upgrade-seed.mjs
 
 echo "== new image reads the production layout =="
 run_container scb-upgrade-check-new --entrypoint bun "$NEW_TEST_IMAGE" /test/upgrade-check.mjs
@@ -198,7 +217,7 @@ startup scb-upgrade-new "$NEW_IMAGE" "$TMP/new-startup.log"
 require_slack_rejected scb-upgrade-new "$TMP/new-startup.log"
 
 echo "== rollback: the production image reads the data the new image left =="
-run_container scb-upgrade-check-old --entrypoint node "$OLD_IMAGE" /test/upgrade-check.mjs
+run_container scb-upgrade-check-old --entrypoint "$OLD_MODULES_ENTRYPOINT" "$OLD_MODULES_IMAGE" /test/upgrade-check.mjs
 
 startup scb-upgrade-old "$OLD_IMAGE" "$TMP/old-startup.log" old
 require_slack_rejected scb-upgrade-old "$TMP/old-startup.log"
