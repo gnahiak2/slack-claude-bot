@@ -702,9 +702,10 @@ bot starts exactly as before, logs one line and listens on nothing.
    `SLACK_OAUTH_REDIRECT_URL` **and** the same path without its first segment,
    plus `/healthz` in both forms, so a proxy that strips the prefix works too.
    Everything else is a 404. The health route answers `{"ok":true}` and, when
-   the container was given a full 40-character `SOURCE_COMMIT` (Coolify passes
-   the deployed commit), `{"ok":true,"commit":"<sha>"}`; any other value is
-   omitted and nothing else is reported.
+   it has a full 40-character commit — a valid `SOURCE_COMMIT` (Coolify passes
+   the deployed commit) or the commit recorded in the image at build time —
+   `{"ok":true,"commit":"<sha>"}`; any other value is omitted and nothing else
+   is reported.
 
 **The manifest update is optional for the bot, not for the feature.** The new
 manifest entries — `features.agent_view`, `settings.is_mcp_enabled`,
@@ -1963,6 +1964,7 @@ loads real b6f3a80 store files from `test/fixtures/b6f3a80/`.
 | `src/login.ts`, `src/logging.ts`, `src/redact.ts`, `src/throttle.ts`, `src/threadContext.ts`, `src/rotateKeys.ts` | Supporting modules |
 | `scripts/init-secrets.sh` | Creates `./secrets` (700/600) for compose |
 | `docker/claude-as-agent` | `setpriv` launcher that becomes `AGENT_UID` before running Claude |
+| `docker/resolve-commit.sh` | Reads only `.git/HEAD`, `.git/packed-refs` and `.git/refs/heads/**` from the build context to write the image's `/app/COMMIT` |
 | `plugins/slack-skills/` | Root-owned bundled local skill plugin copied into the image |
 | `slack-manifest.yaml` | Slack app manifest used in step 2 |
 | `Dockerfile` | Compiles the bot with Bun; Node 22 runtime image (Node is for the agents' shell) with pinned Python document libraries and bundled skills |
@@ -1997,9 +1999,12 @@ Orchard builds the repository's `Dockerfile` directly; `docker-compose.yml` and
 `docker-compose.coolify.yml` remain supported for compose deployments.
 
 - **Build and runtime.** Build from `Dockerfile`, expose port `3000`, use the
-  recreate strategy and run one replica. Orchard passes `GIT_SHA` as a build
-  argument; the image turns it into `SOURCE_COMMIT`, which `/healthz` reports
-  when it is a full 40-character SHA. A runtime `SOURCE_COMMIT` still wins.
+  recreate strategy and run one replica. The image records the commit it was
+  built from in `/app/COMMIT`, worked out from the clone's `.git` metadata at
+  build time. Orchard's `GIT_SHA` build argument becomes the image ENV
+  `SOURCE_COMMIT` and is used only when it is a full 40-character SHA (its
+  builder sends the literal `unknown` when its own git call fails); `/healthz`
+  reports the valid one, and a runtime `SOURCE_COMMIT` still wins.
 - **Volumes (four).** `/app/data`, `/app/workspaces`, `/app/agent-state` and
   `/run/secrets`.
 - **Secrets.** Put `slack_bot_token`, `slack_signing_secret` and `encryption_keys`
@@ -2042,9 +2047,13 @@ availability` stays at "Runtime only" and the Docker build cache keeps working
 (see "Application build arguments" and the env-file behaviour in the
 [Docker Compose build docs](https://coolify.io/docs/applications/builds/docker-compose)).
 
-`/claude/healthz` reports `{"ok":true,"commit":"<40-hex sha>"}` when that
-variable is a full 40-character hex SHA, and just `{"ok":true}` when it is
-missing or anything else (a local run, an older image, a truncated value).
+`/claude/healthz` reports `{"ok":true,"commit":"<40-hex sha>"}` when it has a
+full 40-character commit: a valid `SOURCE_COMMIT` in the runtime environment
+(Coolify's value, or the image ENV from Orchard's `GIT_SHA`) wins, otherwise the
+image's `/app/COMMIT` is used, and if neither is usable it returns just
+`{"ok":true}` (a local run, a build without git metadata, a truncated value).
+Orchard's builder passes the literal `unknown` as `GIT_SHA`, so the build-time
+`/app/COMMIT` is what lets `verify-deploy` see the deployed commit there.
 Nothing else is exposed. `verify-deploy` polls
 `https://api.gnahiak2.dev/claude/healthz` every 10 seconds for up to ten
 minutes; it passes when the route reports the commit just deployed or a newer

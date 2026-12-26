@@ -9,7 +9,8 @@ import "./keepAlive.js";
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { LogLevel } from "@slack/bolt";
@@ -214,8 +215,13 @@ test("config: an empty string is the documented default for every compose settin
     "LOG_LEVEL",
   ];
 
-  const unset = parseRuntimeConfig({});
-  const empty = parseRuntimeConfig(Object.fromEntries(names.map((name) => [name, ""])));
+  // `null` = parse the environment alone: these tests are about defaults, not
+  // about the /app/COMMIT file the image carries.
+  const unset = parseRuntimeConfig({}, null);
+  const empty = parseRuntimeConfig(
+    Object.fromEntries(names.map((name) => [name, ""])),
+    null,
+  );
   assert.deepEqual(empty, unset);
 
   // Explicit expectations: empty never loosens a restriction.
@@ -243,11 +249,31 @@ test("config: an empty string is the documented default for every compose settin
 
 test("config: SOURCE_COMMIT is the deployed commit only when it is a full SHA", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
-  assert.equal(parseRuntimeConfig({ SOURCE_COMMIT: sha }).commit, sha);
-  assert.equal(parseRuntimeConfig({ SOURCE_COMMIT: sha.toUpperCase() }).commit, sha);
+  assert.equal(parseRuntimeConfig({ SOURCE_COMMIT: sha }, null).commit, sha);
+  assert.equal(parseRuntimeConfig({ SOURCE_COMMIT: sha.toUpperCase() }, null).commit, sha);
   for (const value of ["", "unknown", sha.slice(0, 7), `${sha}\n${sha}`]) {
-    assert.equal(parseRuntimeConfig({ SOURCE_COMMIT: value }).commit, null, value);
+    assert.equal(parseRuntimeConfig({ SOURCE_COMMIT: value }, null).commit, null, value);
   }
+});
+
+test("config: the commit falls back to the image's build-time file (Orchard)", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "scb-config-commit-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "COMMIT");
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  writeFileSync(file, `${sha}\n`);
+
+  // What Orchard's builder actually sends: no usable SOURCE_COMMIT at all.
+  assert.equal(parseRuntimeConfig({ SOURCE_COMMIT: "unknown" }, file).commit, sha);
+  assert.equal(parseRuntimeConfig({}, file).commit, sha);
+
+  // A valid runtime value still wins, which is what Coolify delivers.
+  const deployed = "fedcba9876543210fedcba9876543210fedcba98";
+  assert.equal(parseRuntimeConfig({ SOURCE_COMMIT: deployed }, file).commit, deployed);
+
+  // An empty file (no git metadata at build time) is still "no commit".
+  writeFileSync(file, "");
+  assert.equal(parseRuntimeConfig({ SOURCE_COMMIT: "unknown" }, file).commit, null);
 });
 
 test("config: empty path and directory overrides use the default", () => {

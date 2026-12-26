@@ -1,6 +1,29 @@
 # syntax=docker/dockerfile:1
 
 # ---------------------------------------------------------------------------
+# Commit stage: which commit this image is being built from, worked out from
+# the git metadata in the build context.
+#
+# Orchard builds with the whole clone as the build context, but the
+# `git rev-parse HEAD || echo unknown` its builder runs fails there, so the
+# GIT_SHA build argument arrives as the literal "unknown" and /healthz could
+# never report the deployed commit. .dockerignore lets through only
+# .git/HEAD, .git/packed-refs and .git/refs/heads/**, which is enough to
+# resolve a detached HEAD, a loose branch ref or a packed one, shallow clones
+# included — no git binary in the image and no repository objects in it either.
+#
+# The whole (already reduced) context is copied rather than .git on its own:
+# COPY cannot name an optional path, and a build without .git is legitimate (a
+# git archive export, a source tarball, a linked worktree where .git is a FILE).
+# docker/resolve-commit.sh writes the one-line file, empty in all those cases.
+# ---------------------------------------------------------------------------
+FROM node:22-slim AS commit
+
+COPY . /context
+COPY docker/resolve-commit.sh /usr/local/bin/resolve-commit
+RUN sh /usr/local/bin/resolve-commit /context /commit
+
+# ---------------------------------------------------------------------------
 # Build stage: compile the bot into one executable (scripts/build.ts).
 #
 # The x64 build targets Bun's "baseline" runtime, which also runs on hosts
@@ -124,11 +147,20 @@ RUN chmod 0755 /usr/local/bin/claude-as-agent \
 # The bot itself runs as root so it can hand per-user directories to their uids;
 # compose/Orchard drop every capability except the ones the bot needs.
 #
-# Orchard passes the deployed commit as the build arg GIT_SHA. Keep these last
-# so a changing commit does not invalidate the expensive layers above. An unset
-# or invalid value stays empty/invalid, which the bot treats as "no commit"; a
-# runtime SOURCE_COMMIT (compose/Coolify) overrides the image ENV. It is not on
-# the agent environment allowlist, so agents never inherit it.
+# The commit this image was built from, one small file (see the commit stage at
+# the top). It is copied last so a new commit rebuilds only this layer and the
+# expensive apt/npm layers above stay cached. Root-owned 0444: the bot reads it
+# at startup, agents may read it and nobody may rewrite it. An empty file means
+# "unknown", which the health route reports as just {"ok":true}.
+COPY --from=commit /commit /app/COMMIT
+RUN chmod 0444 /app/COMMIT
+
+# Orchard's builder may still pass the deployed commit as the build arg GIT_SHA;
+# it is used when it is a full 40-character SHA and ignored otherwise (Orchard
+# sends the literal "unknown" when its own git call fails), in which case the
+# bot falls back to /app/COMMIT above. A runtime SOURCE_COMMIT (compose/Coolify)
+# still wins over both. It is not on the agent environment allowlist, so agents
+# never inherit it.
 ARG GIT_SHA
 ENV SOURCE_COMMIT=$GIT_SHA
 
