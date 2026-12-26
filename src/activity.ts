@@ -96,6 +96,9 @@ export const HIDDEN_TOOLS: ReadonlySet<string> = new Set([
   "TodoReadAll",
 ]);
 
+/** Every search tool of the user's Slack MCP server starts with this. */
+const SLACK_SEARCH_PREFIX = "mcp__slackuser__slack_search_";
+
 /** True when this tool should not appear in the plan. */
 export function isHiddenTool(name: string): boolean {
   return HIDDEN_TOOLS.has(name.trim());
@@ -243,6 +246,11 @@ export function describeTool(
       return "delegating work";
     }
     default: {
+      if (name.startsWith(SLACK_SEARCH_PREFIX)) {
+        const query = cleanDynamic(redact(field(input, "query")));
+        const room = LABEL_LIMIT - "searching Slack: ".length;
+        return query ? `searching Slack: ${truncate(query, room)}` : "searching Slack";
+      }
       const label = cleanDynamic(redact(name));
       return `using ${truncate(label, LABEL_LIMIT - 6) || "a tool"}`;
     }
@@ -611,6 +619,13 @@ export interface ActivityView {
   outcome: ActivityOutcome;
   /** Run id for the Stop button. Omitted when the run is over or stopping. */
   stopValue?: string;
+  /** Total run time, shown in the header once the run has ended. */
+  elapsedMs?: number;
+  /**
+   * `plan` (default) is Slack's native collapsible plan block; `text` is the
+   * mrkdwn section used when Slack rejects that block.
+   */
+  layout?: "plan" | "text";
 }
 
 const PHASE_ICONS: Record<PhaseStatus, string> = {
@@ -675,8 +690,105 @@ export function phaseLines(phase: Phase, maxActions = DEFAULT_MAX_ACTIONS): stri
   return lines;
 }
 
+/** Labels are stored lowercase (the status line needs that); shown capitalised. */
+function capitalise(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/** Plan and task titles are plain text, where backticks would show literally. */
+function plainTitle(text: string): string {
+  return capitalise(text.replace(/`/g, ""));
+}
+
+/** One bullet: the label's `code` spans become styled text elements. */
+function bullet(label: string): types.RichTextSection {
+  const elements = capitalise(label)
+    .split(/(`[^`]+`)/)
+    .filter((part) => part.length > 0)
+    .map((part): types.RichTextText =>
+      /^`[^`]+`$/.test(part)
+        ? { type: "text", text: part.slice(1, -1), style: { code: true } }
+        : { type: "text", text: part },
+    );
+  return { type: "rich_text_section", elements };
+}
+
+/** The bullets under one phase, oldest action first, then its subagents. */
+function phaseBullets(phase: Phase, maxActions: number): string[] {
+  const only = phase.actions.length === 1 ? phase.actions[0] : undefined;
+  if (
+    phase.autoTitled &&
+    phase.subagents.length === 0 &&
+    only?.repeat === 1 &&
+    only.status !== "failed"
+  ) {
+    // The title already is this action; do not say it twice.
+    return [];
+  }
+
+  // An error phase is one the run ended in, so its open calls did not fail
+  // themselves: they were cut short.
+  const failure = phase.status === "error" ? " (not completed)" : " (failed)";
+  const note = (status: ActionStatus): string => (status === "failed" ? failure : "");
+
+  // `actions` is newest first: keep the newest, show them in order.
+  const actions = phase.actions.slice(0, maxActions).reverse();
+  return [
+    ...actions.map(
+      (action) =>
+        `${action.label}${action.repeat > 1 ? ` ×${action.repeat}` : ""}${note(action.status)}`,
+    ),
+    ...phase.subagents.map(
+      (line) =>
+        `${line.agent} · ${truncate(line.detail, LABEL_LIMIT + 16)}${note(line.status)}`,
+    ),
+  ];
+}
+
+/** Slack's native collapsible plan: one task per phase, oldest first. */
+export function planBlock(view: ActivityView): types.PlanBlock {
+  const { tracker, outcome, elapsedMs } = view;
+  const total = elapsedMs === undefined ? "" : ` · ${formatDuration(elapsedMs)}`;
+
+  return {
+    type: "plan",
+    // No running timer: a title that ticks would defeat identical-render skips.
+    title:
+      outcome === "running"
+        ? plainTitle(tracker.currentPhase?.title ?? "Working…")
+        : `${outcomeTitle(outcome)}${total}`,
+    tasks: tracker.all.map((phase): types.TaskCardBlock => {
+      const duration =
+        phase.endedAt === null
+          ? ""
+          : ` · ${formatDuration(phase.endedAt - phase.startedAt)}`;
+      const bullets = phaseBullets(phase, tracker.actionsPerPhase);
+      return {
+        type: "task_card",
+        task_id: phase.id,
+        title: `${plainTitle(phase.title)}${duration}`,
+        status: phase.status,
+        ...(bullets.length === 0
+          ? {}
+          : {
+              details: {
+                type: "rich_text",
+                elements: [
+                  {
+                    type: "rich_text_list",
+                    style: "bullet",
+                    elements: bullets.map(bullet),
+                  },
+                ],
+              },
+            }),
+      };
+    }),
+  };
+}
+
 /**
- * The plan body: heading, then phases oldest first. When the history does not
+ * The `text` layout: heading, then phases oldest first. When the history does not
  * fit in one Slack section, the oldest phases are summarised as a count so the
  * newest work is always what is shown.
  */
@@ -720,10 +832,12 @@ export function activityBlocks(view: ActivityView): types.KnownBlock[] {
   if (!tracker.hasActions) return [];
 
   const blocks: types.KnownBlock[] = [
-    {
-      type: "section",
-      text: { type: "mrkdwn", text: planText(tracker, outcome) },
-    },
+    view.layout === "text"
+      ? {
+          type: "section",
+          text: { type: "mrkdwn", text: planText(tracker, outcome) },
+        }
+      : planBlock(view),
   ];
 
   if (outcome === "running" && stopValue) {

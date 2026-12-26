@@ -16,6 +16,7 @@ import {
   isHiddenTool,
   outcomeTitle,
   phaseLines,
+  planBlock,
   planText,
   sentenceTitle,
   truncate,
@@ -93,6 +94,17 @@ test("activity: a missing tool input still produces a friendly line", () => {
   assert.equal(describeTool("Bash", {}, WORKSPACE), "running a command");
   assert.equal(describeTool("WebSearch", {}, WORKSPACE), "searching the web");
   assert.equal(describeTool("WebFetch", { url: "not a url" }, WORKSPACE), "reading a page");
+});
+
+test("activity: Slack search tools are labelled with their query", () => {
+  assert.equal(
+    describeTool("mcp__slackuser__slack_search_public", { query: "lily roadmap" }, WORKSPACE),
+    "searching Slack: lily roadmap",
+  );
+  assert.equal(
+    describeTool("mcp__slackuser__slack_search_messages", {}, WORKSPACE),
+    "searching Slack",
+  );
 });
 
 test("activity: dynamic parts are cleaned and never exceed the label limit", () => {
@@ -328,6 +340,20 @@ test("activity: duration formatting has no zero padding", () => {
 // Block Kit
 // ---------------------------------------------------------------------------
 
+/** The rich text Slack expects for a task's details, one array per bullet. */
+function bullets(...lines: object[][]): object {
+  return {
+    type: "rich_text",
+    elements: [
+      {
+        type: "rich_text_list",
+        style: "bullet",
+        elements: lines.map((elements) => ({ type: "rich_text_section", elements })),
+      },
+    ],
+  };
+}
+
 test("activity: a run with no tool action produces no activity message", () => {
   const { tracker } = harness();
   assert.deepEqual(activityBlocks({ tracker, outcome: "running", stopValue: "run-1" }), []);
@@ -341,9 +367,22 @@ test("activity: the running plan shows the latest phase title and a Stop button"
 
   const blocks = activityBlocks({ tracker, outcome: "running", stopValue: "run-1" });
   assert.equal(blocks.length, 2);
-  const section = blocks[0] as { text?: { text?: string } };
-  assert.ok(section.text?.text?.startsWith("*Look at the tests*"));
-  assert.ok(section.text?.text?.includes("⏳ running `npm test`"));
+  assert.deepEqual(blocks[0], {
+    type: "plan",
+    title: "Look at the tests",
+    tasks: [
+      {
+        type: "task_card",
+        task_id: "phase-1",
+        title: "Look at the tests",
+        status: "in_progress",
+        details: bullets([
+          { type: "text", text: "Running " },
+          { type: "text", text: "npm test", style: { code: true } },
+        ]),
+      },
+    ],
+  });
 
   const actions = blocks[1] as { elements?: Array<{ action_id?: string; value?: string }> };
   assert.equal(actions.elements?.[0]?.action_id, "claude_stop");
@@ -356,7 +395,23 @@ test("activity: a finished plan is headed by the outcome and has no button", () 
   tick(42_000);
 
   tracker.finishAll("ok");
-  const completed = activityBlocks({ tracker, outcome: "ok" });
+  // The only action already is the title, so it is not repeated as a bullet.
+  assert.deepEqual(activityBlocks({ tracker, outcome: "ok", elapsedMs: 102_000 }), [
+    {
+      type: "plan",
+      title: "Completed · 1m 42s",
+      tasks: [
+        {
+          type: "task_card",
+          task_id: "phase-1",
+          title: "Reading a.ts · 42s",
+          status: "complete",
+        },
+      ],
+    },
+  ]);
+
+  const completed = activityBlocks({ tracker, outcome: "ok", layout: "text" });
   assert.equal(completed.length, 1);
   const section = completed[0] as { text?: { text?: string } };
   assert.ok(section.text?.text?.startsWith("*Completed*"));
@@ -366,6 +421,36 @@ test("activity: a finished plan is headed by the outcome and has no button", () 
   assert.equal(outcomeTitle("ok"), "Completed");
   assert.equal(outcomeTitle("failed"), "Failed");
   assert.equal(outcomeTitle("stopped"), "Stopped");
+});
+
+test("activity: plan bullets are chronological, with repeats, failures and subagents", () => {
+  const { tracker } = harness();
+  tracker.apply({ type: "text_delta", text: "Search for the thread." });
+  for (const id of ["t1", "t2"]) {
+    tool(tracker, id, "mcp__slackuser__slack_search_public", { query: "lily roadmap" });
+  }
+  tracker.apply({ type: "tool_start", id: "t3", name: "WebSearch", input: { query: "a & b" } });
+  tracker.apply({ type: "tool_end", id: "t3", ok: false });
+  tracker.apply({ type: "subagent_start", id: "s1", agent: "researcher", description: "find docs" });
+
+  assert.deepEqual(planBlock({ tracker, outcome: "running" }).tasks?.[0]?.details, bullets(
+    [{ type: "text", text: "Searching Slack: lily roadmap ×2" }],
+    [{ type: "text", text: "Searching the web: a & b (failed)" }],
+    [{ type: "text", text: "Researcher · find docs" }],
+  ));
+});
+
+test("activity: a call cut short by Stop is not called a failure", () => {
+  const { tracker } = harness();
+  tracker.apply({ type: "tool_start", id: "t1", name: "WebSearch", input: { query: "x" } });
+  tracker.finishAll("stopped");
+
+  const task = planBlock({ tracker, outcome: "stopped", elapsedMs: 3000 }).tasks?.[0];
+  assert.equal(task?.status, "error");
+  assert.deepEqual(
+    task?.details,
+    bullets([{ type: "text", text: "Searching the web: x (not completed)" }]),
+  );
 });
 
 test("activity: stopped and failed runs leave the open phase as an error", () => {

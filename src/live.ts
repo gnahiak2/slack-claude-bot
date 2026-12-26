@@ -7,7 +7,9 @@
  *
  * Rendering strategy, chosen after checking the Slack docs and SDK typings:
  *
- *  - The activity message is plain Block Kit, edited in place. It is posted
+ *  - The activity message is a Block Kit `plan` block, edited in place. It is not
+ *    a stream, because Slack closes a stream after 10 minutes. If Slack rejects
+ *    the block, the run falls back to a plain mrkdwn section. It is posted
  *    lazily, on the first real tool action: a pure chat answer gets no activity
  *    message at all, just the status line and the answer.
  *  - `assistant.threads.setStatus` is best effort. Slack documents it for
@@ -27,6 +29,7 @@ import type { WebClient } from "@slack/web-api";
 
 import {
   ActivityTracker,
+  type ActivityView,
   type PhaseAction,
   activityBlocks,
   activityFallbackText,
@@ -386,6 +389,8 @@ export class LiveRun {
   private activityTs: string | null = null;
   /** Serialized last render, so an identical edit is never sent. */
   private lastActivityRender = "";
+  /** Becomes `text` for the rest of the run once Slack rejects a plan block. */
+  private activityLayout: "plan" | "text" = "plan";
   private lastTextAt = 0;
   private finished = false;
   private stopRequested = false;
@@ -571,25 +576,23 @@ export class LiveRun {
       return;
     }
 
-    const blocks = activityBlocks({ tracker: this.tracker, outcome });
-    if (blocks.length === 0) return;
-
-    await this.writeActivity(blocks, activityFallbackText(this.tracker, outcome));
+    await this.writeActivity({
+      tracker: this.tracker,
+      outcome,
+      elapsedMs: this.elapsedMs,
+    });
   }
 
   private async renderActivity(): Promise<void> {
     if (this.finished) return;
     if (!this.tracker.hasActions) return;
 
-    const blocks = activityBlocks({
+    await this.writeActivity({
       tracker: this.tracker,
       outcome: "running",
       // While stopping, drop the button but keep the plan visible.
       ...(this.stopRequested ? {} : { stopValue: this.run.id }),
     });
-    if (blocks.length === 0) return;
-
-    await this.writeActivity(blocks, activityFallbackText(this.tracker, "running"));
 
     // Keep the short status line on the current action. It dedupes and
     // throttles internally; Slack also clears it whenever we post, which
@@ -602,10 +605,10 @@ export class LiveRun {
   }
 
   /** Update the plan message, or post it the first time. True when posted. */
-  private async writeActivity(
-    blocks: ReturnType<typeof activityBlocks>,
-    text: string,
-  ): Promise<boolean> {
+  private async writeActivity(view: ActivityView): Promise<boolean> {
+    const blocks = activityBlocks({ ...view, layout: this.activityLayout });
+    if (blocks.length === 0) return false;
+    const text = activityFallbackText(view.tracker, view.outcome);
     const render = `${text}\u0000${JSON.stringify(blocks)}`;
     if (render === this.lastActivityRender) return false;
     this.lastActivityRender = render;
@@ -621,6 +624,7 @@ export class LiveRun {
       } catch (error) {
         // Let the next scheduled render try again.
         this.lastActivityRender = "";
+        if (this.fallBackToText(error)) return this.writeActivity(view);
         this.deps.log(`could not update the activity message: ${shortError(error)}`);
       }
       return false;
@@ -639,9 +643,20 @@ export class LiveRun {
       // A missing activity message must not take the run down: the answer can
       // still be posted normally.
       this.lastActivityRender = "";
+      if (this.fallBackToText(error)) return this.writeActivity(view);
       this.deps.log(`could not post the activity message: ${shortError(error)}`);
       return false;
     }
+  }
+
+  /** Switch to the text layout when Slack rejected the plan block itself. */
+  private fallBackToText(error: unknown): boolean {
+    if (this.activityLayout === "text") return false;
+    const code = (error as { data?: { error?: unknown } } | null)?.data?.error;
+    if (code !== "invalid_blocks" && code !== "invalid_blocks_format") return false;
+    this.activityLayout = "text";
+    this.deps.log(`plan block rejected, using text instead: ${shortError(error)}`);
+    return true;
   }
 
   // -- answer ---------------------------------------------------------------

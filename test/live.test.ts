@@ -111,8 +111,8 @@ test("live: no plan message before the first tool, and a plan on the first tool"
   const plans = posted.filter((message) => message.blocks);
   assert.equal(plans.length, 1);
   const body = JSON.stringify(plans[0]?.blocks);
-  assert.ok(body.includes("*Let me look at the test first*"));
-  assert.ok(body.includes("reading `app.ts`"));
+  assert.ok(body.includes('"title":"Let me look at the test first"'));
+  assert.ok(body.includes('"text":"app.ts","style":{"code":true}'));
   assert.equal(plans[0]?.thread_ts, "1.0");
 
   live.onEvent({ type: "tool_end", id: "t1", ok: true });
@@ -155,8 +155,8 @@ test("live: a finished plan is updated in place with the outcome and no Stop but
   const final = updated.filter((message) => message.blocks).at(-1);
   assert.ok(final, "expected a final plan update");
   const body = JSON.stringify(final.blocks);
-  assert.ok(body.includes("*Completed*"));
-  assert.ok(body.includes("running `npm test`"));
+  assert.ok(body.includes('"title":"Completed · 0s"'));
+  assert.ok(body.includes("Running npm test"));
   assert.ok(!body.includes("claude_stop"), "the Stop button must be gone");
   // One plan message for the whole run, not one per edit.
   assert.equal(posted.filter((message) => message.blocks).length, 1);
@@ -173,9 +173,41 @@ test("live: a stopped run's final plan says Stopped and its phase is an error", 
 
   const final = updated.filter((message) => message.blocks).at(-1);
   const body = JSON.stringify(final?.blocks);
-  assert.ok(body.includes("*Stopped*"));
-  assert.ok(body.includes("✗"), "unfinished work is marked as an error");
+  assert.ok(body.includes('"title":"Stopped · 0s"'));
+  assert.ok(body.includes('"status":"error"'), "unfinished work is marked as an error");
 });
+
+for (const method of ["postMessage", "update"] as const) {
+  test(`live: a plan block rejected by chat.${method} is resent as text`, async () => {
+    const { client, posted, updated, logs } = fakeClient();
+    const chat = client.chat as unknown as Record<
+      string,
+      (args: Recorded) => Promise<unknown>
+    >;
+    const send = chat[method]!;
+    let rejected = 0;
+    chat[method] = async (args) => {
+      if (JSON.stringify(args.blocks ?? []).includes('"type":"plan"')) {
+        rejected += 1;
+        throw Object.assign(new Error("invalid_blocks"), { data: { error: "invalid_blocks" } });
+      }
+      return send(args);
+    };
+
+    const { live } = liveRun(client, logs);
+    await live.start();
+    live.onEvent({ type: "tool_start", id: "t1", name: "Bash", input: { command: "npm test" } });
+    await settle();
+    live.onEvent({ type: "tool_end", id: "t1", ok: true });
+    await live.finish({ state: "ok", chunks: ["done"] });
+
+    assert.equal(rejected, 1, "the plan block is not tried again in this run");
+    assert.equal(posted.filter((message) => message.blocks).length, 1);
+    const final = updated.filter((message) => message.blocks).at(-1);
+    assert.ok(JSON.stringify(final?.blocks).includes("*Completed*"));
+    assert.equal(logs.filter((line) => line.includes("plan block rejected")).length, 1);
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Tokens per second
