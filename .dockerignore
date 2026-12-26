@@ -7,6 +7,16 @@ secrets
 .env
 .env.*
 .git
+# The commit stage reads HEAD/refs to learn which commit this image is, so a
+# little git metadata has to reach the build. Nothing else from .git does: no
+# objects, no index, no hooks, no config. A detached HEAD lives in HEAD, a loose
+# branch ref in .git/refs/heads/<branch>, a packed one in packed-refs, and a
+# shallow clone still has all three.
+!.git/HEAD
+!.git/packed-refs
+!.git/refs
+!.git/refs/heads
+!.git/refs/heads/**
 .gitignore
 *.log
 *.tsbuildinfo

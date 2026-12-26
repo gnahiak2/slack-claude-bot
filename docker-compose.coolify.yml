@@ -59,7 +59,9 @@ services:
     # them is the deploy commit, SOURCE_COMMIT: a runtime value, so no build
     # argument and Advanced -> Build -> Source commit availability stays
     # "Runtime only". The bot reports it from /healthz when it is a full
-    # 40-character SHA and omits it otherwise; nothing else is exposed.
+    # 40-character SHA; otherwise it falls back to the commit the image
+    # recorded at build time, if any, and omits it when neither is usable;
+    # nothing else is exposed.
     #
     # Do NOT add SOURCE_COMMIT to `environment:` above: a ${SOURCE_COMMIT}
     # reference makes Coolify create an application variable of that name, and

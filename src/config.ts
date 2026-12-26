@@ -21,7 +21,7 @@ import {
   parseInstructionsEditors,
   type InstructionsEditors,
 } from "./channelConfig.js";
-import { parseCommit } from "./commit.js";
+import { COMMIT_FILE, resolveCommit } from "./commit.js";
 import { parseAllowedCredentialTypes, type CredentialType } from "./credentials.js";
 import {
   DEFAULT_INTERACTIVE_TIMEOUT_MS,
@@ -76,8 +76,10 @@ export interface RuntimeConfig {
   pathPrefix: string;
   shutdownWaitMs: number;
   /**
-   * The commit Coolify reports for this deployment, or null when
-   * `SOURCE_COMMIT` is unset or not a full 40-character hex SHA.
+   * The commit this deployment runs, or null when nothing usable identifies it:
+   * a valid `SOURCE_COMMIT` (Coolify's runtime value, or the image ENV built
+   * from Orchard's `GIT_SHA`), otherwise the commit recorded in the image at
+   * `/app/COMMIT`, otherwise nothing.
    */
   commit: string | null;
 }
@@ -117,9 +119,17 @@ export function parseHttpPort(raw: string | undefined): number {
   return port;
 }
 
-/** Parse the whole startup configuration. Throws on invalid model settings. */
+/**
+ * Parse the whole startup configuration. Throws on invalid model settings.
+ *
+ * `commitFile` is the build-time commit file to fall back on when
+ * `SOURCE_COMMIT` is unusable (the image's `/app/COMMIT`, written by
+ * `docker/resolve-commit.sh`). Pass `null` to parse the environment alone, which
+ * is what a test without an image around it wants.
+ */
 export function parseRuntimeConfig(
   env: Record<string, string | undefined> = process.env,
+  commitFile: string | null = COMMIT_FILE,
 ): RuntimeConfig {
   const autoClassifierModel = (env.AUTO_CLASSIFIER_MODEL ?? "").trim();
   const slackApiUrl = (env.SLACK_API_URL ?? "").trim();
@@ -166,6 +176,6 @@ export function parseRuntimeConfig(
     httpPort: parseHttpPort(env.OAUTH_PORT),
     pathPrefix: parsePathPrefix(env.PUBLIC_PATH_PREFIX),
     shutdownWaitMs: parseShutdownWaitMs(env.SHUTDOWN_WAIT_MS),
-    commit: parseCommit(env.SOURCE_COMMIT),
+    commit: resolveCommit(env, commitFile),
   };
 }
