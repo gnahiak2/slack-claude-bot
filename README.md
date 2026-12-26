@@ -269,26 +269,34 @@ new permissions and the new events never arrive. Existing installs must add
 ### 3. Configure
 
 ```sh
-cp .env.example .env          # non-secret settings only
-./scripts/init-secrets.sh     # prompts for the Slack secrets, generates a master key
+cp .env.example .env && chmod 600 .env
 ```
 
-`init-secrets.sh` creates `./secrets` (mode `700`) and three files (mode `600`):
+Fill in the three required values in `.env`:
 
-| File | Contents |
+| Variable | Contents |
 | --- | --- |
-| `secrets/slack_bot_token` | `xoxb-…` bot user OAuth token |
-| `secrets/slack_signing_secret` | the app's signing secret (32 hex characters) |
-| `secrets/encryption_keys` | `<keyId>:<64 hex chars>` master keys, one per line |
+| `SLACK_BOT_TOKEN` | `xoxb-…` bot user OAuth token |
+| `SLACK_SIGNING_SECRET` | the app's signing secret (32 hex characters) |
+| `ENCRYPTION_KEYS` | `k1:` followed by the output of `openssl rand -hex 32` |
 
-Existing files are kept; `--force` replaces them and generates a new master key,
-which makes every stored credential unreadable (each user then has to run
-`/claude-login` again). `./secrets` is ignored by git and by the Docker build.
+Back up `ENCRYPTION_KEYS`: losing it makes every stored credential unreadable
+(each user then has to run `/claude-login` again). `.env` is ignored by git and
+by the Docker build.
 
-The bot refuses to start if `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET` or
-`ENCRYPTION_KEY` is set as an environment variable: an env var is visible in
-`docker inspect` and `/proc/<pid>/environ`. For local `bun run dev` only,
-`ALLOW_INSECURE_ENV_SECRETS=1` re-enables them and logs a warning.
+#### Secret files instead
+
+A variable is visible in `docker inspect` and to root in `/proc/<pid>/environ`.
+To avoid that, leave the three values empty and run `./scripts/init-secrets.sh`.
+It prompts for the Slack secrets, generates a master key and creates `./secrets`
+(mode `700`) with `slack_bot_token`, `slack_signing_secret` and
+`encryption_keys` (mode `600`). Existing files are kept; `--force` replaces them,
+master key included.
+
+When a secret's file exists it wins over the variable, and the bot logs the name
+of the variable it ignored. So to move an existing install to `.env`, copy the
+values over (join the lines of `encryption_keys` with commas), then move the
+files out of `./secrets`.
 
 ### 4. Run
 
@@ -298,11 +306,11 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-Compose mounts `./secrets/<name>` at `/run/secrets/<name>`. These are bind
-mounts, so the host file's mode is what the container sees: keep them `600`
-(startup rejects anything group- or world-readable). To use a different path,
-set `<NAME>_FILE`, for example `SLACK_BOT_TOKEN_FILE=/etc/slack/token`;
-otherwise `/run/secrets/<name>` is used.
+Compose passes `.env` to the container and mounts `./secrets` at `/run/secrets`.
+That is a bind mount, so the host file's mode is what the container sees: keep
+secret files `600` (startup rejects anything group- or world-readable). To use a
+different path, set `<NAME>_FILE`, for example
+`SLACK_BOT_TOKEN_FILE=/etc/slack/token`.
 
 On every start the bot reconciles ownership inside the bind mounts: `data/`
 becomes root-owned `0700`, `workspaces/` and `agent-state/` become root-owned
@@ -691,10 +699,9 @@ bot starts exactly as before, logs one line and listens on nothing.
    | `OAUTH_PORT` | `3000` (default) |
    | `SLACK_CLIENT_SECRET_FILE` | `/run/secrets/slack_client_secret` (default) |
 
-3. **The client secret** in `secrets/slack_client_secret`, mode 600, created by
-   hand (`printf '%s' "$SECRET" > secrets/slack_client_secret && chmod 600 …`).
-   `scripts/init-secrets.sh` deliberately does not create it, so a missing file
-   can never break `docker compose up`.
+3. **The client secret** as `SLACK_CLIENT_SECRET`, or in
+   `secrets/slack_client_secret`, mode 600, created by hand. Without it the
+   feature stays off and startup is unaffected.
 4. **Routing.** `docker-compose.yml` publishes the port on `127.0.0.1` only, so
    put your own proxy in front of it locally. `docker-compose.coolify.yml`
    publishes no host port and only `expose`s `OAUTH_PORT`; route the public
@@ -1067,7 +1074,7 @@ in that thread) can fork it.
 ## Configuration
 
 All settings are environment variables, read once at startup; restart to change
-them. `.env` is loaded by Compose and holds non-secret values only.
+them. `.env` is loaded by Compose and by `bun run dev`, `start` and `rotate-keys`.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
@@ -1099,11 +1106,11 @@ them. `.env` is loaded by Compose and holds non-secret values only.
 | `SLACK_OAUTH_REDIRECT_URL` | unset | Optional: the exact https callback URL, e.g. `https://example.com/claude/slack/oauth/callback`; it must be in the app manifest's `oauth_config.redirect_urls`. |
 | `OAUTH_PORT` | `3000` | The HTTP port for Slack events, `/healthz` and the OAuth callback. The name is historical. |
 | `PUBLIC_PATH_PREFIX` | `claude` | First path segment of the public URL. Every route is answered with and without it, so a proxy may strip it or not. |
-| `SLACK_CLIENT_SECRET_FILE` | `/run/secrets/slack_client_secret` | Optional: the app's client secret file (mode 600). A missing file leaves the feature off and startup unaffected. |
-| `SLACK_BOT_TOKEN_FILE` | `/run/secrets/slack_bot_token` | Path to the bot token file. |
-| `SLACK_SIGNING_SECRET_FILE` | `/run/secrets/slack_signing_secret` | Path to the signing secret file. |
-| `ENCRYPTION_KEYS_FILE` | `/run/secrets/encryption_keys` | Path to the master-keys file. `ENCRYPTION_KEY_FILE` is accepted as an older spelling. |
-| `ALLOW_INSECURE_ENV_SECRETS` | unset | Local development only: read `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET` and `ENCRYPTION_KEY` from the environment. Never use it in a deployment. |
+| `SLACK_BOT_TOKEN` | required | The bot user OAuth token (`xoxb-…`). |
+| `SLACK_SIGNING_SECRET` | required | The app's signing secret. |
+| `ENCRYPTION_KEYS` | required | Master keys, `<id>:<64 hex>`, comma-separated; the last one is active. A single bare key in `ENCRYPTION_KEY` also works. |
+| `SLACK_CLIENT_SECRET` | unset | Optional: the app's client secret for the hosted-MCP feature. |
+| `<NAME>_FILE` | `/run/secrets/<name>` | Path to the file for any of the four secrets above (mode 600). An existing file wins over the variable. `ENCRYPTION_KEY_FILE` is accepted as an older spelling of `ENCRYPTION_KEYS_FILE`. |
 
 Nothing else is configurable at runtime: the tool set, the 8-phase cap and the
 chunk size are constants in code.
@@ -1450,19 +1457,20 @@ and `data/usage.json`. The `savedAt` / `updatedAt` timestamps in
 `data/users.json` sit outside the sealed value and are not secret. The mode is
 checked and repaired at startup and on every write.
 
-### Secret files (plaintext)
+### Bot secrets (plaintext)
 
 This is the trust boundary, stated plainly: **the Slack tokens and the master
-encryption key are plaintext files in `./secrets`, mode `600`.** Anyone who can
-read those files, and anyone with root on the host, can control the bot and
-decrypt every stored user credential. Back up
-`./secrets/encryption_keys` separately: without it, stored credentials cannot be
-recovered and users must log in again.
+encryption key are plaintext, in `.env` or in `./secrets`.** Anyone who can read
+those files, and anyone with root or Docker access on the host, can control the
+bot and decrypt every stored user credential. Back up the master keys
+separately: without them, stored credentials cannot be recovered and users must
+log in again.
 
-At startup each secret file is read once, trimmed and kept in memory. Startup
-fails fast, naming the variable and path but never the value, when a file is
-missing, is a symlink or not a regular file, is group- or world-readable, is
-empty, does not look like a Slack token, or is a malformed keys file.
+At startup each secret is read once, trimmed and kept in memory. Startup fails
+fast, naming the variable or path but never the value, when a secret is missing,
+does not look like a Slack token or signing secret, or is a malformed key list,
+and when a secret file is a symlink, not a regular file, group- or
+world-readable, or empty.
 
 #### Optional: encrypt `./secrets` for git with sops + age
 
@@ -1486,7 +1494,9 @@ commit the `*.enc` files. Decrypt after checkout, before
 
 ### Master keys and rotation
 
-`secrets/encryption_keys` has one entry per line:
+`ENCRYPTION_KEYS` in `.env` holds comma-separated entries
+(`k1:6f0a…,k2:9c31…`); `secrets/encryption_keys` has the same entries, one per
+line:
 
 ```
 # comments and blank lines are ignored
@@ -1495,7 +1505,7 @@ k2:9c31…                       # LAST key line = active key for new records
 legacy:3b7d…                   # optional: the pre-v2 ENCRYPTION_KEY
 ```
 
-The last non-`legacy` line encrypts new records; earlier lines stay for
+The last non-`legacy` entry encrypts new records; earlier ones stay for
 decryption. `legacy:` matches the old single `ENCRYPTION_KEY` and only reads v1
 records written by older versions. Duplicate ids, duplicate key material,
 non-64-hex values and weak keys (all zero or one repeated byte) are rejected at
@@ -1503,7 +1513,7 @@ startup. Generate a key with `openssl rand -hex 32`.
 
 Rotation is append-only:
 
-1. Append a new line, e.g. `k2:<openssl rand -hex 32>`.
+1. Append a new entry, e.g. `k2:<openssl rand -hex 32>`.
 2. Re-encrypt everything now. This covers every sealed store:
    credentials (`data/users.json`), memory notes (`data/memory.json`), schedule
    prompts (`data/schedules.json`), channel instructions (`data/channels.json`),
@@ -1530,7 +1540,7 @@ Rotation is append-only:
    logged out, notes are skipped, and a due schedule can be disabled. The safe
    sequence is: stop the bot, run `rotate-keys`, start the bot. Restarting the
    bot after appending the key also migrates records lazily on read.
-3. Once no record references the old id, delete its line and restart.
+3. Once no record references the old id, delete its entry and restart.
 
 ### What the agent can see
 
@@ -1814,14 +1824,14 @@ transcripts) and can be deleted.
   admin/owner is verified with `users.info`; clearing all channel notes needs an
   admin. Notes are always labelled in prompts and `list_memories` output as
   untrusted reference data written by a named Slack user.
-- **The secret files are plaintext.** See
+- **The bot's secrets are plaintext.** See
   [How credentials are protected](#how-credentials-are-protected): the Slack
-  tokens and master key are readable by anyone who can read `./secrets`, and by
-  root on the host.
+  tokens and master key are readable by anyone who can read `.env` or
+  `./secrets`, and by root on the host.
 - **Key rotation is manual.** `bun run rotate-keys` covers every sealed store
   (credentials, memory, schedules, channel instructions, connector URLs/headers),
   reports counts per store, and exits non-zero if a record still uses an old key
-  or cannot be decrypted. Losing `secrets/encryption_keys`, or re-running
+  or cannot be decrypted. Losing the master keys, or re-running
   `init-secrets.sh --force`, makes every stored record unreadable.
 - **Slack's hosted MCP server needs Slack's approval.** Only internal and
   Marketplace apps can use `mcp.slack.com`, a workspace admin must approve the
@@ -1858,7 +1868,7 @@ transcripts) and can be deleted.
 ```sh
 bun install
 cp .env.example .env
-./scripts/init-secrets.sh     # or point SLACK_*_FILE / ENCRYPTION_KEYS_FILE somewhere
+# fill in the secrets in .env
 
 bun run dev                   # restarts on change
 bun run typecheck             # tsc
@@ -1875,20 +1885,8 @@ Slack has to reach your machine to deliver events, so point a tunnel (for exampl
 `cloudflared tunnel --url http://localhost:3000`) at the port and use its address
 as the Request URL of a development app.
 
-For local development the secret files are not at `/run/secrets`, so either
-export their paths:
-
-```sh
-export SLACK_BOT_TOKEN_FILE="$PWD/secrets/slack_bot_token"
-export SLACK_SIGNING_SECRET_FILE="$PWD/secrets/slack_signing_secret"
-export ENCRYPTION_KEYS_FILE="$PWD/secrets/encryption_keys"
-bun run dev
-```
-
-or, for a quick throwaway setup, set `ALLOW_INSECURE_ENV_SECRETS=1` plus
-`SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET` and `ENCRYPTION_KEY`; the bot logs a warning
-for every secret it reads that way. That mode must never be used for a
-deployment.
+`bun run dev`, `start` and `rotate-keys` read `.env` from the repository. The
+executable on its own does not: pass it real environment variables.
 
 The unit tests cover the pure logic (phases, formatting, model/effort
 resolution, commands, crypto, secrets, stores, usage, chunking, uploads, the
@@ -2009,7 +2007,8 @@ Orchard builds the repository's `Dockerfile` directly; `docker-compose.yml` and
   `/run/secrets`.
 - **Secrets.** Put `slack_bot_token`, `slack_signing_secret` and `encryption_keys`
   (and optionally `slack_client_secret`) in `/run/secrets` as root-owned `0600`
-  files inside a root-owned `0700` directory.
+  files inside a root-owned `0700` directory, or set them as environment
+  variables instead.
 - **Environment.** Set `SLACK_CLIENT_ID` and `SLACK_OAUTH_REDIRECT_URL` for
   Slack's hosted-MCP callback; other optional settings come from `.env.example`.
 - **Deploys.** Orchard auto-deploys the `production` branch, which CI only

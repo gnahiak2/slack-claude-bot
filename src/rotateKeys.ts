@@ -15,8 +15,8 @@ import type { RotationReport } from "./store.js";
 /**
  * `bun run rotate-keys` / `docker compose run --rm bot /app/slack-claude-bot rotate-keys`
  *
- * Re-encrypts every sealed store with the active key (the last key line in the
- * keys file): credentials (`users.json`), memory notes (`memory.json`),
+ * Re-encrypts every sealed store with the active key (the last entry in
+ * ENCRYPTION_KEYS or the keys file): credentials (`users.json`), memory notes (`memory.json`),
  * schedule prompts (`schedules.json`), channel instructions (`channels.json`),
  * connector URLs/auth headers (`connectors.json`), Slack account tokens
  * (`slack-tokens.json`) and grants still waiting to be revoked
@@ -27,10 +27,11 @@ import type { RotationReport } from "./store.js";
  *
  * Typical rotation:
  *
- *   1. append `k2:<openssl rand -hex 32>` to ./secrets/encryption_keys
+ *   1. append `,k2:<openssl rand -hex 32>` to ENCRYPTION_KEYS in .env (or a
+ *      `k2:...` line to ./secrets/encryption_keys)
  *   2. STOP the bot (see below), run this script, then start the bot again
  *      (or restart the bot and let records migrate lazily on read)
- *   3. remove the old `k1:` line once no record references it
+ *   3. remove the old `k1:` entry once no record references it
  *
  * Running it while the bot is live
  * --------------------------------
@@ -45,7 +46,7 @@ import type { RotationReport } from "./store.js";
  * key (so it has both keys and migrates lazily), then run rotate-keys only if
  * you accept the concurrent-write window.
  *
- * This script needs the keys file and data/*.json only; it does not touch
+ * This script needs the master keys and data/*.json only; it does not touch
  * Slack.
  */
 
@@ -124,7 +125,7 @@ export async function rotateKeys(options: RotateKeysOptions = {}): Promise<numbe
   for (const entry of reports) {
     logReport(write, entry.label, entry.report);
   }
-  write(`rotate-keys: keys file has ${describeKeyRing(keys)}`);
+  write(`rotate-keys: master keys: ${describeKeyRing(keys)}`);
 
   const activeId = keys.active.id;
   const failed = reports.reduce((sum, entry) => sum + entry.report.failed, 0);
@@ -140,7 +141,7 @@ export async function rotateKeys(options: RotateKeysOptions = {}): Promise<numbe
   if (failed > 0) {
     writeError(
       `rotate-keys: ${failed} record(s) could not be decrypted and were left untouched ` +
-        "(no values printed). Restore the missing key line, or remove/recreate the " +
+        "(no values printed). Restore the missing key, or remove/recreate the " +
         "affected record (users may need /claude-login again).",
     );
   }

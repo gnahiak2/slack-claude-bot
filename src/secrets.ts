@@ -11,16 +11,19 @@ import {
 } from "./keys.js";
 
 /**
- * Loading secrets from files.
+ * Loading secrets.
  *
- * Deployment: every secret lives in a file, mounted at /run/secrets/<name> by
- * docker compose (or pointed at with <NAME>_FILE). Secrets are read once at
- * startup, trimmed, and kept in memory only.
+ * Each secret comes from its file when that file exists (`<NAME>_FILE`,
+ * otherwise /run/secrets/<name>), and from the environment variable of the same
+ * name otherwise, which is how `.env` supplies it. Secrets are read once at
+ * startup and trimmed.
  *
- * Plain secret environment variables are refused: an env var shows up in
- * `docker inspect`, in `/proc/<pid>/environ` and in child processes, which is
- * exactly what this module exists to avoid. `ALLOW_INSECURE_ENV_SECRETS=1`
- * re-enables them for local `bun run dev` and logs a loud warning.
+ * The file wins so that an install with secret files keeps its master key
+ * whatever `.env` says; a variable ignored that way is logged by name.
+ *
+ * A secret in the environment is visible in `docker inspect` and to root in
+ * `/proc/<pid>/environ`. Agents never see it: their environment is built from an
+ * allowlist (`buildAgentEnv`) and they run under another uid.
  */
 
 export interface SecretOptions {
@@ -32,56 +35,41 @@ export interface LoadedSecrets {
   slackBotToken: string;
   slackSigningSecret: string;
   keys: KeyRing;
-  /** True when at least one secret came from a plain env var (dev only). */
-  insecureEnvSecrets: boolean;
+  /** Names of the secrets that came from the environment instead of a file. */
+  fromEnv: string[];
 }
-
-/** Env vars that must never carry a secret in a deployment. */
-export const PLAINTEXT_SECRET_ENV_KEYS = [
-  "SLACK_BOT_TOKEN",
-  "SLACK_SIGNING_SECRET",
-  "ENCRYPTION_KEY",
-] as const;
 
 const DEFAULT_SECRETS_DIR = "/run/secrets";
 const BOT_TOKEN_PREFIX = "xoxb-";
 const SIGNING_SECRET_HELP =
   "see the Slack app's Basic Information -> App Credentials -> Signing Secret";
 
-export function parseInsecureEnvSecrets(env: NodeJS.ProcessEnv): boolean {
-  return /^(1|true|yes|on)$/i.test((env.ALLOW_INSECURE_ENV_SECRETS ?? "").trim());
+function envValue(env: NodeJS.ProcessEnv, name: string): string {
+  return (env[name] ?? "").trim();
 }
 
-/** Plain secret env vars that are present and non-empty. */
-export function plaintextSecretEnvKeys(env: NodeJS.ProcessEnv): string[] {
-  return PLAINTEXT_SECRET_ENV_KEYS.filter(
-    (name) => (env[name] ?? "").trim() !== "",
-  );
-}
-
-/**
- * Refuse to start when a secret is supplied through the environment, unless
- * the caller explicitly opted into insecure local development.
- */
-export function assertNoPlaintextEnvSecrets(
+function logIgnoredEnv(
   env: NodeJS.ProcessEnv,
-  insecure: boolean,
+  names: readonly string[],
+  path: string,
+  log: (message: string) => void,
 ): void {
-  const present = plaintextSecretEnvKeys(env);
-  if (present.length === 0 || insecure) return;
+  for (const name of names) {
+    if (envValue(env, name) !== "") {
+      log(`secrets: ${name} in the environment is ignored because ${path} exists`);
+    }
+  }
+}
 
-  const list = present.join(", ");
-  throw new Error(
-    `${list} ${present.length === 1 ? "is" : "are"} set in the environment, but ` +
-      "secrets must come from files. Remove the variable(s) and put each secret in a " +
-      "file (scripts/init-secrets.sh creates ./secrets for docker compose; " +
-      "/run/secrets/<name> is the default, or set <NAME>_FILE). " +
-      "ALLOW_INSECURE_ENV_SECRETS=1 is only for local development.",
+function missingSecretError(envKey: string, path: string, hint = ""): Error {
+  return new Error(
+    `${envKey}: not set, and secret file ${path} not found ` +
+      `(set ${envKey} in .env, or create the file with scripts/init-secrets.sh)${hint}`,
   );
 }
 
 /**
- * Where a secret comes from: `<ENV_NAME>_FILE`, otherwise
+ * Where a secret's file is: `<ENV_NAME>_FILE`, otherwise
  * `/run/secrets/<env_name_lowercased>`.
  */
 export function resolveSecretPath(envKey: string, env: NodeJS.ProcessEnv): string {
@@ -181,7 +169,6 @@ export function validateSlackToken(
 
 interface SecretValue {
   value: string;
-  /** "file" or "env" (env only with ALLOW_INSECURE_ENV_SECRETS). */
   source: "file" | "env";
   path: string;
 }
@@ -196,15 +183,12 @@ async function fileExists(path: string): Promise<boolean> {
   }
 }
 
-/** Read one secret from its file, or from the plain env in insecure dev mode. */
+/** Read one secret from its file or the environment; null when neither has it. */
 async function readSecret(
   envKey: string,
-  opts: Required<Pick<SecretOptions, "env">> & {
-    insecure: boolean;
-    log: (message: string) => void;
-  },
-): Promise<SecretValue> {
-  const { env, insecure, log } = opts;
+  opts: SecretOptions,
+): Promise<SecretValue | null> {
+  const env = opts.env ?? process.env;
   const path = resolveSecretPath(envKey, env);
 
   if (await fileExists(path)) {
@@ -212,65 +196,43 @@ async function readSecret(
     // string cannot be reliably zeroed; the file buffer at least can.)
     const buffer = await readSecretFile({ path, envKey });
     try {
-      const value = buffer.toString("utf8").trim();
-      if (value.length === 0) {
-        throw new Error(`${envKey}: secret file ${path} is empty`);
-      }
-      return { value, source: "file", path };
+      logIgnoredEnv(env, [envKey], path, opts.log ?? (() => undefined));
+      return { value: buffer.toString("utf8").trim(), source: "file", path };
     } finally {
       buffer.fill(0);
     }
   }
 
-  if (!insecure) {
-    throw new Error(
-      `${envKey}: secret file ${path} not found ` +
-        "(create it with scripts/init-secrets.sh, or set " +
-        `${envKey}_FILE)` +
-        (envKey === "SLACK_SIGNING_SECRET" ? `; ${SIGNING_SECRET_HELP}` : ""),
-    );
-  }
-
-  const fromEnv = (env[envKey] ?? "").trim();
-  if (fromEnv.length === 0) {
-    throw new Error(
-      `${envKey}: secret file ${path} not found and ${envKey} is not set`,
-    );
-  }
-
-  log(
-    `WARNING: ALLOW_INSECURE_ENV_SECRETS is set, so ${envKey} is read from the ` +
-      "plain environment. This is for local development only; deployments must " +
-      "use secret files.",
-  );
-  return { value: fromEnv, source: "env", path };
+  const value = envValue(env, envKey);
+  return value === "" ? null : { value, source: "env", path };
 }
 
 async function loadSlackSecret(
   envKey: "SLACK_BOT_TOKEN" | "SLACK_SIGNING_SECRET",
   validate: (value: string) => string | null,
   opts: SecretOptions,
-): Promise<{ value: string; insecure: boolean }> {
-  const env = opts.env ?? process.env;
-  const insecure = parseInsecureEnvSecrets(env);
-  assertNoPlaintextEnvSecrets(env, insecure);
-
-  const secret = await readSecret(envKey, {
-    env,
-    insecure,
-    log: opts.log ?? (() => undefined),
-  });
+): Promise<SecretValue> {
+  const secret = await readSecret(envKey, opts);
+  if (secret === null) {
+    throw missingSecretError(
+      envKey,
+      resolveSecretPath(envKey, opts.env ?? process.env),
+      envKey === "SLACK_SIGNING_SECRET" ? `; ${SIGNING_SECRET_HELP}` : "",
+    );
+  }
+  if (secret.value === "") {
+    throw new Error(`${envKey}: secret file ${secret.path} is empty`);
+  }
 
   const problem = validate(secret.value);
   if (problem !== null) {
-    // Never echo the value; the source path is enough to fix it.
+    // Never echo the value; the source is enough to fix it.
     throw new Error(
-      `${envKey}: ${secret.source === "file" ? secret.path : "environment"} ` +
+      `${envKey}: ${secret.source === "file" ? secret.path : "the environment value"} ` +
         problem,
     );
   }
-
-  return { value: secret.value, insecure: secret.source === "env" };
+  return secret;
 }
 
 /** Slack's signing secret is 32 hex characters; a token pasted by mistake is not. */
@@ -280,22 +242,36 @@ function signingSecretProblem(value: string): string | null {
     : `does not look like a Slack signing secret (32 hex characters; ${SIGNING_SECRET_HELP})`;
 }
 
-/** Load and validate the master keys file. */
+/** Load and validate the master keys, from the keys file or the environment. */
 export async function loadKeyRing(opts: SecretOptions = {}): Promise<KeyRing> {
+  return (await loadKeyRingWithSource(opts)).ring;
+}
+
+async function loadKeyRingWithSource(
+  opts: SecretOptions,
+): Promise<{ ring: KeyRing; fromEnv: string | null }> {
   const env = opts.env ?? process.env;
-  const insecure = parseInsecureEnvSecrets(env);
-  assertNoPlaintextEnvSecrets(env, insecure);
   const log = opts.log ?? (() => undefined);
+  const path = resolveSecretPath("ENCRYPTION_KEYS", env);
 
-  const envKey = "ENCRYPTION_KEYS";
-  const path = resolveSecretPath(envKey, env);
-
-  const ring = (await fileExists(path))
-    ? await readKeyRingFile(path)
-    : await insecureKeyRingFromEnv(env, path, insecure, log);
+  let ring: KeyRing;
+  let fromEnv: string | null = null;
+  if (await fileExists(path)) {
+    ring = await readKeyRingFile(path);
+    logIgnoredEnv(env, ["ENCRYPTION_KEYS", "ENCRYPTION_KEY"], path, log);
+  } else if (envValue(env, "ENCRYPTION_KEYS") !== "") {
+    fromEnv = "ENCRYPTION_KEYS";
+    // A .env value is one line, so entries are separated by commas there.
+    ring = parseKeysFile(envValue(env, fromEnv).replaceAll(",", "\n"), fromEnv);
+  } else if (envValue(env, "ENCRYPTION_KEY") !== "") {
+    fromEnv = "ENCRYPTION_KEY";
+    ring = singleKeyRing(envValue(env, fromEnv));
+  } else {
+    throw missingSecretError("ENCRYPTION_KEYS", path);
+  }
 
   log(`encryption keys: ${describeKeyRing(ring)}`);
-  return ring;
+  return { ring, fromEnv };
 }
 
 async function readKeyRingFile(path: string): Promise<KeyRing> {
@@ -312,27 +288,8 @@ async function readKeyRingFile(path: string): Promise<KeyRing> {
   return parseKeysFile(text, path);
 }
 
-async function insecureKeyRingFromEnv(
-  env: NodeJS.ProcessEnv,
-  path: string,
-  insecure: boolean,
-  log: (message: string) => void,
-): Promise<KeyRing> {
-  if (!insecure) {
-    throw new Error(
-      `ENCRYPTION_KEYS: secret file ${path} not found ` +
-        "(create it with scripts/init-secrets.sh, or set " +
-        "ENCRYPTION_KEYS_FILE)",
-    );
-  }
-
-  const raw = (env.ENCRYPTION_KEY ?? "").trim();
-  if (raw.length === 0) {
-    throw new Error(
-      `ENCRYPTION_KEYS: secret file ${path} not found and ENCRYPTION_KEY is not set`,
-    );
-  }
-
+/** ENCRYPTION_KEY: one bare key, id "k1", which also reads legacy v1 records. */
+function singleKeyRing(raw: string): KeyRing {
   const key = loadEncryptionKey(raw);
   if (isWeakKey(key)) {
     key.fill(0);
@@ -340,13 +297,6 @@ async function insecureKeyRingFromEnv(
       "ENCRYPTION_KEY is all identical bytes (not a real key); generate one with: openssl rand -hex 32",
     );
   }
-
-  log(
-    "WARNING: ALLOW_INSECURE_ENV_SECRETS is set, so ENCRYPTION_KEY is read from " +
-      "the plain environment (single key id \"k1\", also used for legacy v1 " +
-      "records). Deployments must use a keys file.",
-  );
-
   return keyRingFromSingleKey(key);
 }
 
@@ -363,57 +313,30 @@ export async function loadRuntimeSecrets(
     opts,
   );
   const signing = await loadSlackSecret("SLACK_SIGNING_SECRET", signingSecretProblem, opts);
-  const keys = await loadKeyRing(opts);
+  const keys = await loadKeyRingWithSource(opts);
 
   return {
     slackBotToken: bot.value,
     slackSigningSecret: signing.value,
-    keys,
-    insecureEnvSecrets: bot.insecure || signing.insecure,
+    keys: keys.ring,
+    fromEnv: [
+      ...(bot.source === "env" ? ["SLACK_BOT_TOKEN"] : []),
+      ...(signing.source === "env" ? ["SLACK_SIGNING_SECRET"] : []),
+      ...(keys.fromEnv === null ? [] : [keys.fromEnv]),
+    ],
   };
 }
 
 /**
  * Load a secret the bot can run without.
  *
- * Returns null when the file is missing and (in insecure dev mode) the variable
- * is unset, so an optional feature can turn itself off instead of failing
- * startup. The same file rules apply when it *is* present: regular file, no
- * symlink, owner-only mode.
+ * Returns null when it is in neither place, so an optional feature can turn
+ * itself off instead of failing startup. The same file rules apply when a file
+ * is present: regular file, no symlink, owner-only mode.
  */
 export async function loadOptionalSecret(
   envKey: string,
   opts: SecretOptions = {},
 ): Promise<string | null> {
-  const env = opts.env ?? process.env;
-  const insecure = parseInsecureEnvSecrets(env);
-  const log = opts.log ?? (() => undefined);
-  const path = resolveSecretPath(envKey, env);
-
-  if (await fileExists(path)) {
-    const buffer = await readSecretFile({ path, envKey });
-    try {
-      const value = buffer.toString("utf8").trim();
-      return value.length > 0 ? value : null;
-    } finally {
-      buffer.fill(0);
-    }
-  }
-
-  const fromEnv = (env[envKey] ?? "").trim();
-  if (fromEnv.length === 0) return null;
-  if (!insecure) {
-    // This feature is optional, so a misplaced secret must not stop the bot:
-    // the caller logs this and leaves the feature off. Secrets go in files
-    // (an env var is visible in `docker inspect` and /proc/<pid>/environ).
-    throw new Error(
-      `${envKey}: secret file ${path} not found; put the secret in that file ` +
-        "(mode 600) instead of the environment",
-    );
-  }
-  log(
-    `WARNING: ALLOW_INSECURE_ENV_SECRETS is set, so ${envKey} is read from the plain ` +
-      "environment. This is for local development only; deployments must use secret files.",
-  );
-  return fromEnv;
+  return (await readSecret(envKey, opts))?.value || null;
 }

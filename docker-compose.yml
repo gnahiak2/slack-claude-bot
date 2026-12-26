@@ -2,7 +2,7 @@ services:
   bot:
     build: .
     image: slack-claude-bot:latest
-    # .env holds non-secret settings only (model, allowlists, log level, paths).
+    # .env holds the settings and the secrets: keep it mode 600, never commit it.
     env_file:
       - .env
     # Slack delivers events, buttons and slash commands to this port over HTTPS,
@@ -11,13 +11,6 @@ services:
     # Tunnel, ...) in front of it.
     ports:
       - "127.0.0.1:${OAUTH_PORT:-3000}:${OAUTH_PORT:-3000}"
-    # Secret files are mounted at /run/secrets/<name>. They are bind mounts, so
-    # the mode of the host file is what the bot sees: create them with
-    # scripts/init-secrets.sh (0600) and never commit them.
-    secrets:
-      - slack_bot_token
-      - slack_signing_secret
-      - encryption_keys
     volumes:
       # data/ holds sealed credentials + the uid/session/dedupe maps (root 0700).
       # Each user's workspace lives under workspaces/<slackUserId>/ and their
@@ -27,10 +20,12 @@ services:
       - ./data:/app/data
       - ./workspaces:/app/workspaces
       - ./agent-state:/app/agent-state
-      # Optional: the Slack app's client secret for the hosted-MCP OAuth flow.
-      # Mounted as a directory (not a compose secret) so a missing file cannot
-      # break `docker compose up`; point SLACK_CLIENT_SECRET_FILE (in .env) at
-      # /app/secrets-optional/slack_client_secret to use it.
+      # Optional: secret files (scripts/init-secrets.sh, mode 0600) instead of
+      # secrets in .env. A file wins over the variable of the same name. A
+      # directory mount, so missing files cannot break `docker compose up`.
+      - ./secrets:/run/secrets:ro
+      # The same directory at the path older .env files use in
+      # SLACK_CLIENT_SECRET_FILE.
       - ./secrets:/app/secrets-optional:ro
     # Read-only root filesystem: code, node_modules and /usr cannot be modified
     # at runtime, even by root. Everything that must be written is one of the
@@ -68,11 +63,3 @@ services:
       - SETGID
       - SETPCAP
       - CHOWN
-
-secrets:
-  slack_bot_token:
-    file: ./secrets/slack_bot_token
-  slack_signing_secret:
-    file: ./secrets/slack_signing_secret
-  encryption_keys:
-    file: ./secrets/encryption_keys

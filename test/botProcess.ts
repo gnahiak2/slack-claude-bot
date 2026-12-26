@@ -142,7 +142,9 @@ export async function startBot(
       // Keep the environment clean of plain secret names.
       SLACK_BOT_TOKEN: "",
       SLACK_SIGNING_SECRET: "",
+      ENCRYPTION_KEYS: "",
       ENCRYPTION_KEY: "",
+      SLACK_CLIENT_SECRET: "",
       ...options.env,
     },
     stdio: ["ignore", "pipe", "pipe"],

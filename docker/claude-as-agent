@@ -9,7 +9,7 @@
 #
 #   - its Bash tool cannot read the bot's memory or /app/data (the encrypted
 #     per-user credentials, readable only by the bot's uid); the Slack tokens
-#     and master keys are not in the environment at all;
+#     and master keys are never in the agent's own environment;
 #   - it cannot read another Slack user's workspace, home, TMPDIR or Claude
 #     config dir, because those are owned by *their* uid with mode 0710/0700;
 #   - umask 077 makes everything it creates private by default.

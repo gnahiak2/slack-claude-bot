@@ -181,13 +181,13 @@ async function main(): Promise<void> {
   registerKeyRing(secrets.keys);
 
   log(
-    secrets.insecureEnvSecrets
-      ? "secrets: INSECURE - read from the plain environment (ALLOW_INSECURE_ENV_SECRETS)"
+    secrets.fromEnv.length > 0
+      ? `secrets: read from the environment: ${secrets.fromEnv.join(", ")}`
       : "secrets: Slack token, signing secret and master keys read from secret files",
   );
 
   // Slack's hosted MCP server (per-user Slack accounts) is optional. A missing
-  // setting, or a client secret file that cannot be read, only turns the
+  // setting, or a client secret that cannot be read, only turns the
   // feature off: it never fails startup.
   let slackClientSecret: string | null = null;
   try {

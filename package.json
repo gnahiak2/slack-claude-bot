@@ -10,11 +10,11 @@
   },
   "scripts": {
     "build": "bun scripts/build.ts",
-    "start": "./dist/slack-claude-bot",
-    "dev": "bun --watch src/main.ts",
+    "start": "bun --env-file=.env exec ./dist/slack-claude-bot",
+    "dev": "bun --env-file=.env --watch src/main.ts",
     "test": "bun test --parallel=4",
     "typecheck": "tsc -p tsconfig.json",
-    "rotate-keys": "bun src/main.ts rotate-keys",
+    "rotate-keys": "bun --env-file=.env src/main.ts rotate-keys",
     "test:compiled": "BOT_EXECUTABLE=dist/slack-claude-bot bun test --parallel=4 selfExec slackHttp startup legacyManifest"
   },
   "dependencies": {

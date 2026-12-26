@@ -152,7 +152,7 @@ export function parseKeysFile(raw: string, source?: string): KeyRing {
   };
 }
 
-/** Ring for `ALLOW_INSECURE_ENV_SECRETS` local dev, from one ENCRYPTION_KEY. */
+/** Ring from one bare ENCRYPTION_KEY. */
 export function keyRingFromSingleKey(key: Buffer, id = "k1"): KeyRing {
   if (key.length !== KEY_BYTES) {
     throw new Error(`Encryption key must be ${KEY_BYTES} bytes`);
@@ -162,7 +162,7 @@ export function keyRingFromSingleKey(key: Buffer, id = "k1"): KeyRing {
     keys: [master],
     active: master,
     byId: new Map([[id, master]]),
-    // The single dev key also unlocks v1 records written before the upgrade.
+    // The single key also unlocks v1 records written before the upgrade.
     legacy: key,
   };
 }

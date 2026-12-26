@@ -7,6 +7,7 @@ import path from "node:path";
 
 import {
   loadKeyRing,
+  loadOptionalSecret,
   loadRuntimeSecrets,
   readSecretFile,
   resolveSecretPath,
@@ -90,54 +91,82 @@ test("secret file: a missing file names the file and the fix", async () => {
   );
 });
 
-test("plain secret env vars are refused", async () => {
-  const dir = await tempDir();
-  const env = {
-    SLACK_BOT_TOKEN: "xoxb-env-token-value",
-    SLACK_SIGNING_SECRET: FAKE_SIGNING_SECRET,
-    ENCRYPTION_KEY: hexKey(1),
+/** `<NAME>_FILE` settings that point at files which do not exist. */
+function absentFiles(dir: string): Record<string, string> {
+  return {
     SLACK_BOT_TOKEN_FILE: path.join(dir, "absent-bot"),
     SLACK_SIGNING_SECRET_FILE: path.join(dir, "absent-signing"),
     ENCRYPTION_KEYS_FILE: path.join(dir, "absent-keys"),
+    SLACK_CLIENT_SECRET_FILE: path.join(dir, "absent-client"),
   };
+}
 
-  try {
-    await loadRuntimeSecrets({ env, log: () => undefined });
-    assert.fail("expected a throw");
-  } catch (err) {
-    const message = (err as Error).message;
-    assert.match(message, /SLACK_BOT_TOKEN/);
-    assert.match(message, /SLACK_SIGNING_SECRET/);
-    assert.match(message, /ENCRYPTION_KEY/);
-    assert.match(message, /secrets must come from files/);
-    // Never echo a value.
-    assert.ok(!message.includes("xoxb-env-token-value"));
-  }
-});
-
-test("ALLOW_INSECURE_ENV_SECRETS=1 allows env secrets for local dev, loudly", async () => {
-  const dir = await tempDir();
-  const warnings: string[] = [];
+test("secrets are read from the environment when there are no files", async () => {
+  const logs: string[] = [];
   const env = {
-    ALLOW_INSECURE_ENV_SECRETS: "1",
-    SLACK_BOT_TOKEN: "xoxb-env-token-value",
+    ...absentFiles(await tempDir()),
+    SLACK_BOT_TOKEN: " xoxb-env-token-value ",
     SLACK_SIGNING_SECRET: FAKE_SIGNING_SECRET,
-    ENCRYPTION_KEY: hexKey(1),
-    SLACK_BOT_TOKEN_FILE: path.join(dir, "absent-bot"),
-    SLACK_SIGNING_SECRET_FILE: path.join(dir, "absent-signing"),
-    ENCRYPTION_KEYS_FILE: path.join(dir, "absent-keys"),
+    ENCRYPTION_KEYS: `k1:${hexKey(1)},k2:${hexKey(2)}`,
+    SLACK_CLIENT_SECRET: "client-secret-value",
   };
-
-  const secrets = await loadRuntimeSecrets({
-    env,
-    log: (message) => warnings.push(message),
-  });
+  const secrets = await loadRuntimeSecrets({ env, log: (message) => logs.push(message) });
 
   assert.equal(secrets.slackBotToken, "xoxb-env-token-value");
   assert.equal(secrets.slackSigningSecret, FAKE_SIGNING_SECRET);
-  assert.equal(secrets.keys.active.id, "k1");
-  assert.equal(secrets.insecureEnvSecrets, true);
-  assert.ok(warnings.some((m) => /WARNING: ALLOW_INSECURE_ENV_SECRETS/.test(m)));
+  assert.equal(secrets.keys.active.id, "k2");
+  assert.equal(secrets.keys.keys.length, 2);
+  assert.deepEqual(secrets.fromEnv, [
+    "SLACK_BOT_TOKEN",
+    "SLACK_SIGNING_SECRET",
+    "ENCRYPTION_KEYS",
+  ]);
+  assert.equal(await loadOptionalSecret("SLACK_CLIENT_SECRET", { env }), "client-secret-value");
+  assert.ok(!logs.join("\n").includes(hexKey(1)));
+});
+
+test("a single ENCRYPTION_KEY still works as k1", async () => {
+  const ring = await loadKeyRing({
+    env: { ...absentFiles(await tempDir()), ENCRYPTION_KEY: hexKey(1) },
+  });
+  assert.equal(ring.active.id, "k1");
+  assert.equal(ring.legacy?.length, 32);
+});
+
+test("a secret file wins over the environment, and says so without the value", async () => {
+  const dir = await tempDir();
+  const logs: string[] = [];
+  const keys = await writeSecret(dir, "keys", keysFileContent(["k1"]));
+  const ring = await loadKeyRing({
+    env: { ENCRYPTION_KEYS_FILE: keys, ENCRYPTION_KEYS: `other:${hexKey(5)}` },
+    log: (message) => logs.push(message),
+  });
+  assert.equal(ring.active.id, "k1");
+  assert.ok(logs.some((m) => /ENCRYPTION_KEYS in the environment is ignored/.test(m)));
+  assert.ok(!logs.join("\n").includes(hexKey(5)));
+});
+
+test("a secret in neither place names the variable and the file", async () => {
+  const env = { ...absentFiles(await tempDir()), SLACK_BOT_TOKEN: "" };
+  await assert.rejects(
+    loadRuntimeSecrets({ env }),
+    /SLACK_BOT_TOKEN: not set, and secret file .*absent-bot not found .*\.env/,
+  );
+  assert.equal(await loadOptionalSecret("SLACK_CLIENT_SECRET", { env }), null);
+});
+
+test("malformed environment secrets are rejected without echoing them", async () => {
+  const files = absentFiles(await tempDir());
+  await assert.rejects(
+    loadRuntimeSecrets({ env: { ...files, SLACK_BOT_TOKEN: "wrong-value" } }),
+    (err: Error) =>
+      /does not look like a Slack token/.test(err.message) && !err.message.includes("wrong-value"),
+  );
+  await assert.rejects(
+    loadKeyRing({ env: { ...files, ENCRYPTION_KEYS: hexKey(1) } }),
+    (err: Error) =>
+      /ENCRYPTION_KEYS: line 1 is not in/.test(err.message) && !err.message.includes(hexKey(1)),
+  );
 });
 
 test("a token with the wrong prefix is rejected without echoing it", async () => {
@@ -227,7 +256,7 @@ test("loadRuntimeSecrets: full file-based load", async () => {
   assert.equal(secrets.slackBotToken, "xoxb-test-token");
   assert.equal(secrets.slackSigningSecret, FAKE_SIGNING_SECRET);
   assert.equal(secrets.keys.active.id, "k2");
-  assert.equal(secrets.insecureEnvSecrets, false);
+  assert.deepEqual(secrets.fromEnv, []);
 });
 
 test("a signing secret of the wrong shape is rejected without echoing it", async () => {

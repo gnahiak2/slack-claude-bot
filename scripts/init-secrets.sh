@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Create ./secrets for docker compose.
+# Create ./secrets for docker compose: the alternative to secrets in .env.
 #
 #   ./scripts/init-secrets.sh          # create missing files, keep existing ones
 #   ./scripts/init-secrets.sh --force  # overwrite everything (new master key!)
@@ -18,7 +18,7 @@
 #   printf '%s' "$SECRET" > secrets/slack_client_secret && chmod 600 ...
 # A missing file only leaves the feature off; startup is unaffected.
 #
-# Compose mounts these at /run/secrets/<name> as bind mounts, so the host file
+# Compose mounts ./secrets at /run/secrets as a bind mount, so the host file
 # mode is what the container sees. The bot refuses group/world readable files.
 #
 # --force replaces the master key, which makes existing encrypted credentials in

@@ -9,7 +9,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 
 import { NEW_SCOPES } from "../src/slackErrors.ts";
-import { assertReady, startBot } from "./botProcess.ts";
+import { SIGNING_SECRET, assertReady, startBot } from "./botProcess.ts";
+import { hexKey } from "./helpers.ts";
 
 test("startup: the bot starts when the new scopes are missing, without noisy failures", async () => {
   // An app installed before the new scopes: only auth.test works.
@@ -67,6 +68,31 @@ test("startup: a missing signing secret is fatal and says where to find it", asy
   try {
     assert.equal(bot.exitCode(), 1, bot.output());
     assert.match(bot.output(), /SLACK_SIGNING_SECRET: .*Basic Information/s);
+  } finally {
+    await bot.stop();
+  }
+});
+
+test("startup: the bot starts with every secret in the environment", async () => {
+  const bot = await startBot({
+    env: {
+      SLACK_BOT_TOKEN: "xoxb-fake-env-token",
+      SLACK_SIGNING_SECRET: SIGNING_SECRET,
+      ENCRYPTION_KEYS: `k1:${hexKey(41)}`,
+      SLACK_BOT_TOKEN_FILE: "/nonexistent/bot",
+      SLACK_SIGNING_SECRET_FILE: "/nonexistent/signing",
+      ENCRYPTION_KEYS_FILE: "/nonexistent/keys",
+    },
+  });
+  try {
+    assertReady(bot);
+    assert.match(
+      bot.output(),
+      /read from the environment: SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET, ENCRYPTION_KEYS/,
+    );
+    for (const value of ["xoxb-fake-env-token", SIGNING_SECRET, hexKey(41)]) {
+      assert.equal(bot.output().includes(value), false);
+    }
   } finally {
     await bot.stop();
   }
