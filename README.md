@@ -1320,20 +1320,22 @@ unset list means nobody.
 
 While a message runs, the bot groups the work into phases. A phase is one
 coherent piece of work with its tool calls underneath, posted lazily on the
-first real tool call and edited in place:
+first real tool call and edited in place. It is Slack's native `plan` block, so
+the plan and each phase can be collapsed:
 
 ```
-*Run the test suite*
-✓ Read the failing test · 12s
-  ✓ reading `src/app.test.ts`
-  ✓ searching for `TODO`
-✓ delegating to researcher
-    ✓ ↳ researcher · reading `notes.md`
-⏳ Run the test suite
-  ⏳ running `npm test`
-  ⏳ reading `package.json`
-                                        [ Stop ]
+Completed · 1m 42s
+  Read the failing test · 12s
+    • Reading `src/app.test.ts`
+    • Searching for `TODO`
+  Run the test suite · 1m 20s
+    • Running `npm test` ×2
+    • Researcher · reading `notes.md`
 ```
+
+A Stop button sits below the plan while the run is going. If Slack rejects the
+`plan` block, that run falls back to the same content as plain text, with `⏳`
+running, `✓` done and `✗` failed.
 
 - **Phases.** The first sentence of Claude's narration (at most 48 characters)
   titles the next phase. A tool call with no phase open starts one titled with
@@ -1341,15 +1343,16 @@ first real tool call and edited in place:
   a pure chat answer produces no activity message at all. Phases are capped at
   8; after that, actions append to the last one.
 - **Actions.** Each line is one of reading `src/app.ts`, running `npm test`,
-  searching for `TODO`, `searching the web: …` or `reading docs.slack.dev`, with
-  `⏳` running, `✓` done, `✗` failed. They are lowercase, present-progressive and
-  at most 48 characters. Every dynamic part is stripped of control characters
+  searching for `TODO`, `searching the web: …`, `searching Slack: …` or
+  `reading docs.slack.dev`, oldest first, and says so when it failed. They are
+  present-progressive and at most 48 characters. A phase titled by its only
+  action does not repeat it as a bullet. Every dynamic part is stripped of control characters
   and of `< >`, backticks and `|` (and of `*` outside the bot's own inline code),
   so tool input cannot become a mention, a link or bold text. Internal tools such
   as `TodoWrite` never appear. A call repeated in the same phase collapses to one
   line with a `×3`-style count instead of three lines.
 - **Subagents.** An Agent call reads `delegating to researcher`; the subagent's
-  latest tool call sits on a nested line (`↳ researcher · reading \`notes.md\``),
+  latest tool call gets its own line (`Researcher · reading \`notes.md\``),
   up to three per phase. Subagent text is never shown and never joins the
   answer.
 - **Durations.** A phase shows ` · 12s` only once it has ended. The plan is edited
@@ -1357,7 +1360,7 @@ first real tool call and edited in place:
   serialized. Throttled edits honour Slack `429` responses by delaying the next
   edit by `retry_after`.
 - **Header.** While running it is the latest phase's title; at the end it becomes
-  **Completed**, **Stopped** or **Failed**, and unfinished phases are marked as
+  **Completed**, **Stopped** or **Failed** with the total run time, and unfinished phases are marked as
   errors for Stopped and Failed.
 - The answer streams into the thread below the plan. `STREAM_RESPONSES=false`
   turns streaming off; the final text is the same either way. It is split at
